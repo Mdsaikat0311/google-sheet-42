@@ -24,6 +24,7 @@ interface SidebarProps {
   ordersCount?: number;
   ordersProcessingCount?: number;
   ordersHoldCount?: number;
+  ordersPendingCount?: number;
   steadfastCount?: number;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
@@ -41,6 +42,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   ordersCount = 0,
   ordersProcessingCount,
   ordersHoldCount,
+  ordersPendingCount,
   steadfastCount = 0,
   mobileOpen = false,
   onCloseMobile,
@@ -63,7 +65,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       sublabel: 'Orders',
       icon: ShoppingBag,
       badge: (ordersProcessingCount !== undefined && ordersHoldCount !== undefined)
-        ? (ordersProcessingCount + ordersHoldCount > 0 ? ordersProcessingCount + ordersHoldCount : undefined)
+        ? ((ordersProcessingCount + ordersHoldCount + (ordersPendingCount || 0)) > 0
+            ? ordersProcessingCount + ordersHoldCount + (ordersPendingCount || 0)
+            : undefined)
         : ordersCount > 0 ? ordersCount : undefined,
     },
     {

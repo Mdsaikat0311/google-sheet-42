@@ -634,9 +634,10 @@ html.theme-light [class~="bg-emerald-700/60"] {
 }
 html.theme-light .text-emerald-200,
 html.theme-light .text-emerald-300,
+html.theme-light [class*="text-emerald-300/"],
 html.theme-light .text-emerald-400,
 html.theme-light .text-emerald-500 {
-  color: #064e3b !important;
+  color: #065f46 !important;
   font-weight: 700;
 }
 
@@ -668,8 +669,9 @@ html.theme-light .text-sky-300,
 html.theme-light .text-sky-400,
 html.theme-light .text-cyan-200,
 html.theme-light .text-cyan-300,
+html.theme-light [class*="text-cyan-300/"],
 html.theme-light .text-cyan-400 {
-  color: #0c4a6e !important;
+  color: #0e7490 !important;
   font-weight: 700;
 }
 
@@ -741,17 +743,33 @@ html.theme-light [class*="bg-orange-500/"] {
   background-color: #fed7aa !important;
   border-color: #f97316 !important;
 }
+html.theme-light [class*="bg-yellow-500/"] {
+  background-color: #fef9c3 !important;
+  border-color: #eab308 !important;
+}
+html.theme-light [class*="bg-slate-500/"] {
+  background-color: #e2e8f0 !important;
+  border-color: #94a3b8 !important;
+}
 html.theme-light .text-amber-200,
 html.theme-light .text-amber-300,
+html.theme-light [class*="text-amber-300/"],
 html.theme-light .text-amber-400,
 html.theme-light .text-amber-500,
+html.theme-light [class*="text-yellow-200/"],
 html.theme-light .text-yellow-300,
+html.theme-light [class*="text-yellow-300/"],
 html.theme-light .text-yellow-400 {
-  color: #78350f !important;
+  color: #854d0e !important;
+  font-weight: 700;
+}
+html.theme-light [class*="text-slate-300/"] {
+  color: #475569 !important;
   font-weight: 700;
 }
 html.theme-light .text-orange-200,
 html.theme-light .text-orange-300,
+html.theme-light [class*="text-orange-300/"],
 html.theme-light .text-orange-400 {
   color: #9a3412 !important;
   font-weight: 700;
@@ -788,6 +806,7 @@ html.theme-light [class*="bg-red-500/3"] {
 }
 html.theme-light .text-rose-200,
 html.theme-light .text-rose-300,
+html.theme-light [class*="text-rose-300/"],
 html.theme-light .text-rose-400,
 html.theme-light .text-rose-500,
 html.theme-light .text-red-200,
@@ -795,6 +814,15 @@ html.theme-light .text-red-300,
 html.theme-light .text-red-400,
 html.theme-light .text-red-500 {
   color: #9f1239 !important;
+  font-weight: 700;
+}
+html.theme-light [class*="text-purple-300/"],
+html.theme-light [class*="text-indigo-300/"] {
+  color: #0369a1 !important;
+  font-weight: 700;
+}
+html.theme-light [class*="text-teal-300/"] {
+  color: #115e59 !important;
   font-weight: 700;
 }
 

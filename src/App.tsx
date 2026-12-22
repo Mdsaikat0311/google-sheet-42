@@ -88,6 +88,9 @@ import {
   getLastSiteSyncStatuses,
   PLUGIN_SITES_CHANGED_EVENT,
   PLUGIN_SITE_STATUS_EVENT,
+  beginPluginMutation,
+  endPluginMutation,
+  isPluginMutationActive,
 } from './services/plugin';
 import { getOrderCalendarDateObj } from './utils/dateGrouping';
 import {
@@ -340,96 +343,69 @@ export default function App() {
     } catch {}
   }, [courierHistoryMap]);
 
-  // Real-time courier history sync from ALL connected plugins (every device/Cordova install automatically shows plugin-checked data)
-  useEffect(() => {
-    if (!isPluginMode()) return;
-    let cancelled = false;
-    let inFlight = false;
-
-    const getHistorySig = (r?: CourierHistoryResult | null): string => {
-      if (!r) return '';
-      const breakdown = (r.couriers || [])
-        .map((c) => `${c.courier}:${c.total}/${c.delivered}/${c.cancelled}`)
-        .sort()
-        .join('|');
-      return `${r.totalParcels}/${r.deliveredParcels}/${r.cancelledParcels}|${breakdown}`;
-    };
-
-    const syncFromPlugin = async () => {
-      if (cancelled || inFlight || !isPluginMode()) return;
-      const phones = Array.from(
-        new Set(ordersRef.current.map((o) => String(o.customerPhone || '').trim()).filter(Boolean))
-      );
-      if (!phones.length) return;
-      inFlight = true;
-      try {
-        const found = await pluginPeekHistory(phones);
-        if (cancelled) return;
-        const keys = Object.keys(found);
-        if (!keys.length) return;
-        const now = Date.now();
-        setCourierHistoryMap((prev) => {
-          let changed = false;
-          const next = { ...prev };
-          keys.forEach((k) => {
-            const cur = next[k];
-            if (cur && cur.status === 'loading') return;
-            const incoming = found[k];
-            if (cur && cur.status === 'loaded' && cur.data && getHistorySig(cur.data) === getHistorySig(incoming)) {
-              return;
-            }
-            // Brief grace window after an active click on this device so an in-flight plugin DB write never downgrades UI
-            const manualAt = lastManualCourierCheckRef.current.get(k) || 0;
-            if (
-              manualAt > 0 &&
-              now - manualAt < 15000 &&
-              cur?.data?.success &&
-              (cur.data.totalParcels > incoming.totalParcels ||
-                (cur.data.couriers?.length || 0) > (incoming.couriers?.length || 0))
-            ) {
-              return;
-            }
-            next[k] = {
-              status: 'loaded',
-              data: incoming,
-              updatedOrder: cur?.updatedOrder,
-              checkedAt: now,
-            };
-            changed = true;
-          });
-          return changed ? next : prev;
+  // Real-time courier history sync helper (called together with orders & courier list every 3s)
+  const peekHistoryInFlightRef = useRef(false);
+  const syncCourierHistoryFromPlugins = async () => {
+    if (peekHistoryInFlightRef.current || !isPluginMode() || isPluginMutationActive()) return;
+    const phones = Array.from(
+      new Set(ordersRef.current.map((o) => String(o.customerPhone || '').trim()).filter(Boolean))
+    );
+    if (!phones.length) return;
+    peekHistoryInFlightRef.current = true;
+    try {
+      const getHistorySig = (r?: CourierHistoryResult | null): string => {
+        if (!r) return '';
+        const breakdown = (r.couriers || [])
+          .map((c) => `${c.courier}:${c.total}/${c.delivered}/${c.cancelled}`)
+          .sort()
+          .join('|');
+        return `${r.totalParcels}/${r.deliveredParcels}/${r.cancelledParcels}|${breakdown}`;
+      };
+      const found = await pluginPeekHistory(phones);
+      const keys = Object.keys(found);
+      if (!keys.length) return;
+      const now = Date.now();
+      setCourierHistoryMap((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        keys.forEach((k) => {
+          const cur = next[k];
+          if (cur && cur.status === 'loading') return;
+          const incoming = found[k];
+          if (cur && cur.status === 'loaded' && cur.data && getHistorySig(cur.data) === getHistorySig(incoming)) {
+            return;
+          }
+          // Brief grace window after an active click on this device so an in-flight plugin DB write never downgrades UI
+          const manualAt = lastManualCourierCheckRef.current.get(k) || 0;
+          if (
+            manualAt > 0 &&
+            now - manualAt < 15000 &&
+            cur?.data?.success &&
+            (cur.data.totalParcels > incoming.totalParcels ||
+              (cur.data.couriers?.length || 0) > (incoming.couriers?.length || 0))
+          ) {
+            return;
+          }
+          next[k] = {
+            status: 'loaded',
+            data: incoming,
+            updatedOrder: cur?.updatedOrder,
+            checkedAt: now,
+          };
+          changed = true;
         });
-      } finally {
-        inFlight = false;
-      }
-    };
+        return changed ? next : prev;
+      });
+    } finally {
+      peekHistoryInFlightRef.current = false;
+    }
+  };
+  const syncCourierHistoryRef = useRef(syncCourierHistoryFromPlugins);
+  syncCourierHistoryRef.current = syncCourierHistoryFromPlugins;
 
-    syncFromPlugin();
-    const timer = setInterval(() => {
-      if (typeof document === 'undefined' || !document.hidden) {
-        syncFromPlugin();
-      }
-    }, 10000);
-
-    const onVisibilityOrResume = () => {
-      if (typeof document === 'undefined' || !document.hidden) {
-        syncFromPlugin();
-      }
-    };
-
-    document.addEventListener('visibilitychange', onVisibilityOrResume);
-    window.addEventListener('focus', onVisibilityOrResume);
-    window.addEventListener('online', onVisibilityOrResume);
-    document.addEventListener('resume', onVisibilityOrResume);
-
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisibilityOrResume);
-      window.removeEventListener('focus', onVisibilityOrResume);
-      window.removeEventListener('online', onVisibilityOrResume);
-      document.removeEventListener('resume', onVisibilityOrResume);
-    };
+  useEffect(() => {
+    if (!isPluginMode() || orders.length === 0) return;
+    syncCourierHistoryRef.current();
   }, [orders.length, pluginSitesTick]);
 
   // Unentered Steadfast orders count & total quantity (for sidebar and bottom bar badges)
@@ -449,19 +425,22 @@ export default function App() {
     };
   }, [orders, pluginCourierTab]);
 
-  // Processing and Hold orders counts across all products (for Orders tab badges)
-  const { allProductsProcessingCount, allProductsHoldCount, processingAndHoldTotal } = React.useMemo(() => {
+  // Processing, Hold, and Pending orders counts across all products (for Orders tab badges)
+  const { allProductsProcessingCount, allProductsHoldCount, allProductsPendingCount, processingHoldPendingTotal } = React.useMemo(() => {
     let proc = 0;
     let hold = 0;
+    let pend = 0;
     orders.forEach((o) => {
       const s = (o.status || '').toLowerCase();
       if (s.includes('proc') || s.includes('প্রসেসিং')) proc++;
       else if (s.includes('hold') || s.includes('হোল্ড')) hold++;
+      else if (s.includes('pend') || s.includes('পেন্ডিং')) pend++;
     });
     return {
       allProductsProcessingCount: proc,
       allProductsHoldCount: hold,
-      processingAndHoldTotal: proc + hold,
+      allProductsPendingCount: pend,
+      processingHoldPendingTotal: proc + hold + pend,
     };
   }, [orders]);
 
@@ -971,14 +950,15 @@ export default function App() {
     if (isPluginMode()) {
       syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
     }
-    // Orders: a very small "what changed?" call every 1s (plugin mode). Google Sheet data (stock, profit,
-    // sources) changes rarely, so it is read once a minute instead of every 2 seconds.
+    // Unified 5-second real-time poll: orders delta every 5s, courier list every 10s (immediately on order changes),
+    // cached courier history every 15s. Keeps WordPress hosting fast and prevents disconnect/reconnect storms.
     let tick = 0;
     const interval = setInterval(() => {
       if (document.hidden) return; // nobody is looking -> no work
-      tick++;
       const plugin = isPluginMode();
-      if (!plugin || tick % 60 === 0) {
+      if (plugin && isPluginMutationActive()) return; // pause while editing/updating/deleting/sending
+      tick++;
+      if (!plugin || tick % 12 === 0) {
         loadListNamesLive(spreadsheetId, accessToken);
         loadSourcesLive(spreadsheetId, accessToken);
         loadSheet3StockLive(spreadsheetId);
@@ -986,16 +966,20 @@ export default function App() {
       }
       if (plugin) {
         syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
+        if (tick % 3 === 0) {
+          syncCourierHistoryRef.current();
+        }
       }
-    }, isPluginMode() ? 1000 : 15000);
+    }, isPluginMode() ? 5000 : 15000);
 
     const onFocus = () => {
       loadListNamesLive(spreadsheetId, accessToken);
       loadSourcesLive(spreadsheetId, accessToken);
       loadSheet3StockLive(spreadsheetId);
       loadSheet4DataLive(spreadsheetId, accessToken);
-      if (isPluginMode()) {
+      if (isPluginMode() && !isPluginMutationActive()) {
         syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
+        syncCourierHistoryRef.current();
       }
     };
     const onVisibilityChange = () => {
@@ -1004,8 +988,9 @@ export default function App() {
         loadSourcesLive(spreadsheetId, accessToken);
         loadSheet3StockLive(spreadsheetId);
         loadSheet4DataLive(spreadsheetId, accessToken);
-        if (isPluginMode()) {
+        if (isPluginMode() && !isPluginMutationActive()) {
           syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
+          syncCourierHistoryRef.current();
         }
       }
     };
@@ -1599,21 +1584,85 @@ export default function App() {
         throw ordersSettled.reason;
       }
 
-      // Background poll and nothing changed on the website -> leave the screen alone.
-      // (The courier lists are only re-read now and then, or when an order changed.)
+      // Background poll and nothing changed in main orders list -> check live courier list gently (max once per 10s)
       if (silent && ordersSettled.value.changed === false) {
-        if (Date.now() - lastCourierFetchRef.current > 5000) {
+        if (!isPluginMutationActive() && Date.now() - lastCourierFetchRef.current >= 10000) {
           lastCourierFetchRef.current = Date.now();
           try {
             const cr = await pluginGetCourierOrders();
-            const sigOf = (l: Order[]) => l.map((o) => `${o.rowIndex}:${o.courierStatus}:${o.trackingCode}`).join(',');
-            const cSig = (cr.couriers || [])
+            const filteredCr: CourierTabResult = {
+              ...cr,
+              readyToDelivery: cr.readyToDelivery.filter((o) => !isRecentlyDeletedOrder(o)),
+              todayEntry: cr.todayEntry.filter((o) => !isRecentlyDeletedOrder(o)),
+            };
+            const sigOf = (l: Order[]) =>
+              l
+                .map(
+                  (o) =>
+                    `${o.pluginSiteId || ''}:${o.rowIndex}:${o.status}:${o.courierStatus}:${o.deliveryStatus}:${o.trackingCode}:${o.deliveryAmount ?? ''}:${o.deliveryCharge ?? ''}:${o.courierName || ''}`
+                )
+                .join(',');
+            const cSig = (filteredCr.couriers || [])
               .map((c) => `${c.siteId || ''}:${c.key}:${c.label}:${c.ready}`)
               .join(',');
-            const sig = sigOf(cr.readyToDelivery) + '|' + sigOf(cr.todayEntry) + '|' + cSig;
+            const sig = sigOf(filteredCr.readyToDelivery) + '|' + sigOf(filteredCr.todayEntry) + '|' + cSig;
             if (sig !== courierSigRef.current) {
               courierSigRef.current = sig;
-              await refreshPluginCourierTab();
+              setPluginCourierTab((prev) => {
+                if (!filteredCr.fromPluginEndpoint && prev?.fromPluginEndpoint) return prev;
+                return reconcileCourierTabWithOrders(filteredCr, ordersRef.current);
+              });
+              // Push any changed courier tracking/amounts/statuses directly into order cards in real time
+              const metaMap = new Map<string, Order>();
+              filteredCr.readyToDelivery.forEach((co) => {
+                metaMap.set(getOrderCompositeKey(co), { ...co, courierTab: 'ready_to_delivery' });
+                if (co.rowIndex) metaMap.set(`${co.pluginSiteId || 'main'}::row::${co.rowIndex}`, { ...co, courierTab: 'ready_to_delivery' });
+              });
+              filteredCr.todayEntry.forEach((co) => {
+                metaMap.set(getOrderCompositeKey(co), { ...co, courierTab: 'today_entry' });
+                if (co.rowIndex) metaMap.set(`${co.pluginSiteId || 'main'}::row::${co.rowIndex}`, { ...co, courierTab: 'today_entry' });
+              });
+              if (metaMap.size > 0) {
+                setOrders((prevOrders) => {
+                  let anyOrderUpdated = false;
+                  const nextOrders = prevOrders.map((po) => {
+                    const ci =
+                      metaMap.get(getOrderCompositeKey(po)) ||
+                      (po.rowIndex ? metaMap.get(`${po.pluginSiteId || 'main'}::row::${po.rowIndex}`) : undefined);
+                    if (!ci) return po;
+                    const nextTracking = ci.trackingCode ?? po.trackingCode;
+                    const nextCourierStatus = ci.courierStatus ?? po.courierStatus;
+                    const nextDeliveryStatus = ci.deliveryStatus ?? po.deliveryStatus;
+                    const nextDeliveryAmount = ci.deliveryAmount !== undefined ? ci.deliveryAmount : po.deliveryAmount;
+                    const nextDeliveryCharge = ci.deliveryCharge !== undefined ? ci.deliveryCharge : po.deliveryCharge;
+                    const nextCourierTab = ci.courierTab || po.courierTab;
+                    const nextCourierName = ci.courierName ?? po.courierName;
+                    if (
+                      nextTracking === po.trackingCode &&
+                      nextCourierStatus === po.courierStatus &&
+                      nextDeliveryStatus === po.deliveryStatus &&
+                      nextDeliveryAmount === po.deliveryAmount &&
+                      nextDeliveryCharge === po.deliveryCharge &&
+                      nextCourierTab === po.courierTab &&
+                      nextCourierName === po.courierName
+                    ) {
+                      return po;
+                    }
+                    anyOrderUpdated = true;
+                    return {
+                      ...po,
+                      trackingCode: nextTracking,
+                      courierStatus: nextCourierStatus,
+                      deliveryStatus: nextDeliveryStatus,
+                      deliveryAmount: nextDeliveryAmount,
+                      deliveryCharge: nextDeliveryCharge,
+                      courierTab: nextCourierTab,
+                      courierName: nextCourierName,
+                    };
+                  });
+                  return anyOrderUpdated ? nextOrders : prevOrders;
+                });
+              }
             }
           } catch {}
         }
@@ -1833,11 +1882,11 @@ export default function App() {
         }
       }
       if (isPluginMode() && silentRetryTimerRef.current === null && !document.hidden) {
-        const delay = Math.min(10000, 2500 * Math.pow(2, silentRetryAttemptRef.current));
+        const delay = Math.min(20000, 5000 * Math.pow(2, silentRetryAttemptRef.current));
         silentRetryAttemptRef.current = Math.min(silentRetryAttemptRef.current + 1, 2);
         silentRetryTimerRef.current = window.setTimeout(() => {
           silentRetryTimerRef.current = null;
-          if (!document.hidden && isPluginMode()) {
+          if (!document.hidden && isPluginMode() && !isPluginMutationActive()) {
             syncWithSheet(targetSpreadsheetId, targetToken, targetTab, true);
           }
         }, delay);
@@ -1971,50 +2020,55 @@ export default function App() {
         if (order.id) recentUpdatesRef.current.delete(order.id);
       };
 
-      const pluginRes: any = await updateOrderCardViaAppsScript(
-        buildOrderCardPayload(order, payloadOverrides)
-      );
-      if (!pluginRes || pluginRes.success === false) {
-        if (options?.softFailureWarning) {
-          refreshPluginCourierTab();
-          showToast(pluginSuccessText);
-          return true;
-        }
-        clearRecentLock();
-        showToast(
-          `❌ WooCommerce/প্লাগইন আপডেট ব্যর্থ: ${pluginRes?.error || 'সংযোগ সমস্যা'}`,
-          'error'
+      beginPluginMutation();
+      try {
+        const pluginRes: any = await updateOrderCardViaAppsScript(
+          buildOrderCardPayload(order, payloadOverrides)
         );
-        syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
-        return false;
-      }
-
-      if (pluginRes.order) {
-        applyUpdatedOrderEverywhere(pluginRes.order);
-      } else if (!pluginRes.unchanged && !options?.skipVerification) {
-        const verification = await verifyOrderInSheet(
-          spreadsheetId,
-          accessToken,
-          orderSheetTab,
-          { ...order, rowIndex: targetRow },
-          checks
-        );
-        if (verification.matchedOrder) {
-          applyUpdatedOrderEverywhere(verification.matchedOrder);
-        } else if (!verification.verified) {
+        if (!pluginRes || pluginRes.success === false) {
+          if (options?.softFailureWarning) {
+            refreshPluginCourierTab();
+            showToast(pluginSuccessText);
+            return true;
+          }
           clearRecentLock();
           showToast(
-            `❌ প্লাগইনে আপডেট যাচাই করা যায়নি: ${verification.reason || 'ত্রুটি'}`,
+            `❌ WooCommerce/প্লাগইন আপডেট ব্যর্থ: ${pluginRes?.error || 'সংযোগ সমস্যা'}`,
             'error'
           );
           syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
           return false;
         }
-      }
 
-      refreshPluginCourierTab();
-      showToast(pluginSuccessText);
-      return true;
+        if (pluginRes.order) {
+          applyUpdatedOrderEverywhere(pluginRes.order);
+        } else if (!pluginRes.unchanged && !options?.skipVerification) {
+          const verification = await verifyOrderInSheet(
+            spreadsheetId,
+            accessToken,
+            orderSheetTab,
+            { ...order, rowIndex: targetRow },
+            checks
+          );
+          if (verification.matchedOrder) {
+            applyUpdatedOrderEverywhere(verification.matchedOrder);
+          } else if (!verification.verified) {
+            clearRecentLock();
+            showToast(
+              `❌ প্লাগইনে আপডেট যাচাই করা যায়নি: ${verification.reason || 'ত্রুটি'}`,
+              'error'
+            );
+            syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
+            return false;
+          }
+        }
+
+        refreshPluginCourierTab();
+        showToast(pluginSuccessText);
+        return true;
+      } finally {
+        endPluginMutation();
+      }
     }
 
     // Google Sheet Mode
@@ -2504,24 +2558,29 @@ export default function App() {
 
     const hasPluginRecord = !orderToClear.isLocalOrder || (targetRow !== undefined && targetRow > 0);
     if (isPluginMode() && hasPluginRecord) {
-      const res = await pluginDeleteCourierData(orderToClear);
-      if (!res.success) {
-        recentUpdatesRef.current.delete(compositeKey);
+      beginPluginMutation();
+      try {
+        const res = await pluginDeleteCourierData(orderToClear);
+        if (!res.success) {
+          recentUpdatesRef.current.delete(compositeKey);
+          showToast(
+            `❌ প্লাগইন কুরিয়ার ডাটা ডিলিট ত্রুটি: ${res.message || 'ডিলিট করা যায়নি'}`,
+            'error'
+          );
+          syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
+          return false;
+        }
+        if (res.order) {
+          applyUpdatedOrderEverywhere({ ...res.order, courierTab: 'ready_to_delivery' });
+        }
+        await refreshPluginCourierTab();
         showToast(
-          `❌ প্লাগইন কুরিয়ার ডাটা ডিলিট ত্রুটি: ${res.message || 'ডিলিট করা যায়নি'}`,
-          'error'
+          `✅ অর্ডার #${orderToClear.id} এর কুরিয়ার ডাটা প্লাগইন থেকে ডিলিট হয়েছে (Today Entry থেকে সরানো হয়েছে)!`
         );
-        syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
-        return false;
+        return true;
+      } finally {
+        endPluginMutation();
       }
-      if (res.order) {
-        applyUpdatedOrderEverywhere({ ...res.order, courierTab: 'ready_to_delivery' });
-      }
-      await refreshPluginCourierTab();
-      showToast(
-        `✅ অর্ডার #${orderToClear.id} এর কুরিয়ার ডাটা প্লাগইন থেকে ডিলিট হয়েছে (Today Entry থেকে সরানো হয়েছে)!`
-      );
-      return true;
     }
 
     // Google Sheet / Local mode cleanup
@@ -2790,10 +2849,8 @@ export default function App() {
         );
       }
 
-      await Promise.allSettled([
-        refreshPluginCourierTab(),
-        syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true),
-      ]);
+      await refreshPluginCourierTab();
+      await syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
       return res?.success !== false;
     }
 
@@ -2887,8 +2944,10 @@ export default function App() {
       ? getColumnMValueForCourier(savedCourier)
       : `send to ${chosenKey}`;
 
+    const originalOrdersByKey = new Map<string, Order>();
     const now = Date.now();
     ordersToSend.forEach((o) => {
+      originalOrdersByKey.set(getOrderCompositeKey(o), o);
       recentUpdatesRef.current.set(getOrderCompositeKey(o), {
         time: now,
         data: { steadfastStatus: colMText, courierTab: 'today_entry', courierName: courierLabel },
@@ -3043,12 +3102,24 @@ export default function App() {
         res.updatedOrders.forEach((uo: Order) => applyUpdatedOrderEverywhere(uo));
       }
       if (res?.errors?.length || res?.success === false) {
-        if (res?.success === false) {
-          ordersToSend.forEach((o) => {
-            recentUpdatesRef.current.delete(getOrderCompositeKey(o));
-            if (o.id) recentUpdatesRef.current.delete(o.id);
+        const succeededKeys = new Set<string>(
+          (Array.isArray(res?.updatedOrders) ? res.updatedOrders : []).map((uo: Order) =>
+            getOrderCompositeKey(uo)
+          )
+        );
+        ordersToSend.forEach((o) => {
+          const key = getOrderCompositeKey(o);
+          if (succeededKeys.has(key)) return;
+          recentUpdatesRef.current.delete(key);
+          if (o.id) recentUpdatesRef.current.delete(o.id);
+          const orig = originalOrdersByKey.get(key) || o;
+          applyUpdatedOrderEverywhere({
+            ...orig,
+            steadfastStatus: orig.steadfastStatus || 'No Sellect',
+            courierTab: orig.courierTab || 'ready_to_delivery',
+            rowIndex: resolveRowIndex(orig),
           });
-        }
+        });
         const okCount = Array.isArray(res?.updatedOrders) ? res.updatedOrders.length : 0;
         showToast(
           `${okCount > 0 ? `✅ ${okCount}/${ordersToSend.length}টি এন্ট্রি হয়েছে • ` : ''}❌ ${courierLabel} ত্রুটি: ${
@@ -3059,10 +3130,8 @@ export default function App() {
       } else {
         showToast(`✅ ${ordersToSend.length}টি অর্ডার ${planLabel} কুরিয়ারে সফলভাবে এন্ট্রি হয়েছে!`);
       }
-      await Promise.allSettled([
-        refreshPluginCourierTab(),
-        syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true),
-      ]);
+      await refreshPluginCourierTab();
+      await syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
       return;
     }
 
@@ -3747,6 +3816,7 @@ export default function App() {
         ordersCount={orders.length}
         ordersProcessingCount={allProductsProcessingCount}
         ordersHoldCount={allProductsHoldCount}
+        ordersPendingCount={allProductsPendingCount}
         steadfastCount={unenteredSteadfastOrdersCount}
         mobileOpen={isMobileMenuOpen}
         onCloseMobile={() => setIsMobileMenuOpen(false)}
@@ -4096,9 +4166,9 @@ export default function App() {
               className={`absolute -top-1.5 -right-3 px-1.5 py-0.2 rounded-full text-white text-[9px] font-bold shadow ${
                 theme === 'light' ? 'bg-sky-600' : 'bg-[#8a4af3]'
               }`}
-              title={`সকল প্রোডাক্টের প্রসেসিং (${allProductsProcessingCount}) + হোল্ড (${allProductsHoldCount}) = মোট ${processingAndHoldTotal} টি`}
+              title={`সকল প্রোডাক্টের প্রসেসিং (${allProductsProcessingCount}) + হোল্ড (${allProductsHoldCount}) + পেন্ডিং (${allProductsPendingCount}) = মোট ${processingHoldPendingTotal} টি`}
             >
-              {processingAndHoldTotal}
+              {processingHoldPendingTotal}
             </span>
           </div>
           <span className="text-[10px]">Orders</span>

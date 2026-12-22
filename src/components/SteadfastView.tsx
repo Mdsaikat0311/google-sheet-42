@@ -20,6 +20,7 @@ import { Order, Product } from '../types';
 import { getStoredListProductNames } from '../services/sheets';
 import {
   isPluginMode,
+  isPluginMutationActive,
   pluginGetCourierOrders,
   CourierTabResult,
   SharedCourierHistoryEntry,
@@ -473,45 +474,28 @@ export const SteadfastView: React.FC<SteadfastViewProps> = ({
   }, [onSyncSheet]);
 
   const refreshPluginCourierLists = async () => {
-    if (!isPluginMode()) return;
+    if (!isPluginMode() || isPluginMutationActive()) return;
     try {
       const res = await pluginGetCourierOrders();
+      // Never overwrite a valid server-backed courier list with an empty fallback result
+      if (
+        !res.fromPluginEndpoint &&
+        (localPluginCourierTab?.fromPluginEndpoint || externalPluginCourierTab?.fromPluginEndpoint)
+      ) {
+        return;
+      }
       setLocalPluginCourierTab(res);
       onUpdatePluginCourierTab?.(res);
     } catch {
-      // keep fallback classification from orders
+      // keep existing courier list intact
     }
   };
 
-  // Real-time read: silently sync orders & plugin courier lists every 15 seconds and on window focus
+  // Initial load on mount only — App.tsx already runs the unified real-time polling + focus sync loop
   useEffect(() => {
-    onSyncSheetRef.current(true);
-    refreshPluginCourierLists();
-
-    const interval = setInterval(() => {
-      onSyncSheetRef.current(true);
+    if (!isPluginMutationActive()) {
       refreshPluginCourierLists();
-    }, 15000);
-
-    const onFocus = () => {
-      onSyncSheetRef.current(true);
-      refreshPluginCourierLists();
-    };
-    const onVisibilityChange = () => {
-      if (!document.hidden) {
-        onSyncSheetRef.current(true);
-        refreshPluginCourierLists();
-      }
-    };
-
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onVisibilityChange);
-
-    return () => {
-      clearInterval(interval);
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
+    }
   }, []);
 
   // Multi-selection state (scoped by pluginSiteId + order.id so multi-site IDs never collide)
@@ -1238,7 +1222,6 @@ export const SteadfastView: React.FC<SteadfastViewProps> = ({
       recordSentOrders(toSend.map((o) => getSteadfastOrderKey(o)));
       await onBatchSendToSteadfast(toSend, chosenKey);
       setSelectedOrderIds(new Set());
-      setTimeout(() => refreshPluginCourierLists(), 1200);
     } finally {
       setIsSendingBatch(false);
     }

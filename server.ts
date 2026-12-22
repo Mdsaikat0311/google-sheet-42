@@ -694,6 +694,11 @@ async function startServer() {
       const methodRaw = String(req.body?.method || 'GET').toUpperCase();
       const useRestRoute = Boolean(req.body?.useRestRoute);
       const bodyPayload = req.body?.body;
+      const requestedTimeout = Number(req.body?.timeoutMs);
+      const proxyTimeoutMs =
+        Number.isFinite(requestedTimeout) && requestedTimeout > 0
+          ? Math.min(65000, Math.max(5000, Math.round(requestedTimeout)))
+          : 25000;
 
       const allowedMethods = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
       const method = allowedMethods.has(methodRaw) ? methodRaw : 'GET';
@@ -754,7 +759,7 @@ async function startServer() {
           body: serializedBody,
           redirect: 'manual',
           cache: 'no-store',
-          signal: AbortSignal.timeout(15000),
+          signal: AbortSignal.timeout(proxyTimeoutMs),
         });
         if ([301, 302, 303, 307, 308].includes(upstreamRes.status)) {
           const loc = upstreamRes.headers.get('location');

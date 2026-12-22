@@ -252,3 +252,108 @@ export const groupItemsByDate = <T>(
     return b.sortTime - a.sortTime;
   });
 };
+
+const formatClock12 = (hours: number, minutes: number): string => {
+  const period = hours >= 12 ? 'PM' : 'AM';
+  const h12 = hours % 12 === 0 ? 12 : hours % 12;
+  return `${h12}:${String(minutes).padStart(2, '0')} ${period}`;
+};
+
+/**
+ * Extracts a formatted 12-hour clock label (e.g. "7:50 PM") from a string
+ * ONLY when that string explicitly includes a time component.
+ */
+export const extractTimeFromString = (raw: string | undefined): string => {
+  if (!raw) return '';
+  const s = bnToEnDigits(String(raw).trim());
+  if (!s) return '';
+
+  // 1. GViz Date(y, m, d, h, min[, sec]) — only when hours & minutes are present
+  const gvizTime = s.match(/Date\(\d+,\s*\d+,\s*\d+,\s*(\d{1,2}),\s*(\d{1,2})(?:,\s*(\d{1,2}))?\)/i);
+  if (gvizTime) {
+    const h = Number(gvizTime[1]);
+    const m = Number(gvizTime[2]);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      return formatClock12(h, m);
+    }
+  }
+
+  // 2. ISO timestamp with explicit timezone offset (Z or ±HH:MM)
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}.*(Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const tzDate = new Date(s);
+    if (!isNaN(tzDate.getTime()) && tzDate.getFullYear() > 2000) {
+      return formatClock12(tzDate.getHours(), tzDate.getMinutes());
+    }
+  }
+
+  // 3. Date + time separated by space / 'T' / comma (e.g. "9/9/2026 19:50:48", "22/12/2026 05:13 PM")
+  const sepTime = s.match(/(?:[ T,]+)(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?\b/i);
+  if (sepTime) {
+    let h = Number(sepTime[1]);
+    const m = Number(sepTime[2]);
+    const ampm = sepTime[4]?.toLowerCase();
+    if (ampm === 'pm' && h < 12) h += 12;
+    if (ampm === 'am' && h === 12) h = 0;
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      return formatClock12(h, m);
+    }
+  }
+
+  // 4. Standalone time string (e.g. "19:50:48" or "5:13 PM")
+  const onlyTime = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?$/i);
+  if (onlyTime) {
+    let h = Number(onlyTime[1]);
+    const m = Number(onlyTime[2]);
+    const ampm = onlyTime[4]?.toLowerCase();
+    if (ampm === 'pm' && h < 12) h += 12;
+    if (ampm === 'am' && h === 12) h = 0;
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      return formatClock12(h, m);
+    }
+  }
+
+  return '';
+};
+
+/**
+ * Resolves a human-readable 12-hour order time label (e.g. "7:50 PM") from any
+ * available timestamp field on the order, falling back to numeric unix `ts`.
+ */
+export const getOrderDisplayTime = (order: {
+  date?: string;
+  rawDate?: string;
+  createdAt?: string;
+  date_created?: string;
+  created_at?: string;
+  date_created_gmt?: string;
+  time?: string;
+  orderTime?: string;
+  ts?: number | string;
+}): string => {
+  const candidates = [
+    order.rawDate,
+    order.date,
+    order.time,
+    order.orderTime,
+    order.createdAt,
+    order.date_created,
+    order.created_at,
+    order.date_created_gmt,
+  ];
+  for (const raw of candidates) {
+    const label = extractTimeFromString(raw);
+    if (label) return label;
+  }
+
+  const tsNum = Number(order.ts);
+  if (Number.isFinite(tsNum) && tsNum > 0) {
+    const ms = tsNum < 1e12 ? tsNum * 1000 : tsNum;
+    const d = new Date(ms);
+    if (!isNaN(d.getTime()) && d.getFullYear() > 2000) {
+      return formatClock12(d.getHours(), d.getMinutes());
+    }
+  }
+
+  return '';
+};
+

@@ -242,9 +242,59 @@ interface SiteState {
 const siteStates = new Map<string, SiteState>();
 const siteSyncStatusMap = new Map<string, SiteSyncStatus>();
 const siteFailureCounts = new Map<string, number>();
+// Per-site cooldown timestamp so failing sites back off (5s -> 10s -> 20s -> 30s) instead of being hammered every poll
+const sitePollNextTryAt = new Map<string, number>();
+// Cache /meta courier list per site for 60s so /courier polling doesn't repeatedly hit /meta
+const siteMetaCourierCache = new Map<string, { list: CourierOption[]; fetchedAt: number }>();
 
 // Remember the working transport per website URL so polls never waste 5–15s re-probing blocked direct CORS/routes
 const siteTransportCache = new Map<string, { useProxy: boolean; useRestRoute: boolean }>();
+// Remember the working delete endpoint index per website URL so deletes don't hit 404/405 routes repeatedly
+const siteDeleteMethodCache = new Map<string, number>();
+// Remember the working courier-data delete endpoint index per website URL
+const siteCourierDeleteMethodCache = new Map<string, number>();
+// Preserve last known /courier tab data per site so transient timeouts never blank Ready/Today lists to 0
+const siteLastCourierTabCache = new Map<
+  string,
+  { ready: Order[]; today: Order[]; couriers: CourierOption[]; fromEndpoint: boolean }
+>();
+
+// Static hosts (like GitHub Pages) have no /api/plugin-proxy backend — calling POST there always returns 405 Not Allowed
+let proxyUnavailable =
+  typeof window !== 'undefined' &&
+  (window.location.hostname.toLowerCase().endsWith('.github.io') ||
+    window.location.protocol === 'file:');
+
+// Pause background polling while the user is actively editing, updating, deleting, or sending orders
+let activePluginMutations = 0;
+let lastMutationStartAt = 0;
+
+export const beginPluginMutation = (): void => {
+  activePluginMutations += 1;
+  lastMutationStartAt = Date.now();
+};
+
+const touchPluginMutation = (): void => {
+  if (activePluginMutations > 0) {
+    lastMutationStartAt = Date.now();
+  }
+};
+
+export const endPluginMutation = (): void => {
+  activePluginMutations = Math.max(0, activePluginMutations - 1);
+  if (activePluginMutations === 0) lastMutationStartAt = 0;
+};
+
+export const isPluginMutationActive = (): boolean => {
+  if (activePluginMutations <= 0) return false;
+  // Safety cap: never stay paused longer than 90s if an unexpected error interrupted cleanup
+  if (lastMutationStartAt > 0 && Date.now() - lastMutationStartAt > 90000) {
+    activePluginMutations = 0;
+    lastMutationStartAt = 0;
+    return false;
+  }
+  return true;
+};
 
 const formatPluginFetchError = (err: any, fallback: string): string => {
   const raw = String(err?.message || err || '').trim();
@@ -300,19 +350,27 @@ const executePluginHttp = async (
 ): Promise<{ ok: boolean; status: number; rawText: string; data: any }> => {
   let res: Response;
   if (useProxy) {
-    res = await fetch('/api/plugin-proxy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        baseUrl,
-        path,
-        apiKey,
-        method,
-        useRestRoute,
-        ...(method !== 'GET' && body !== undefined ? { body } : {}),
-      }),
-      cache: 'no-store',
-    });
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      res = await fetch('/api/plugin-proxy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl,
+          path,
+          apiKey,
+          method,
+          useRestRoute,
+          timeoutMs,
+          ...(method !== 'GET' && body !== undefined ? { body } : {}),
+        }),
+        cache: 'no-store',
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
   } else {
     let rawUrl: string;
     if (useRestRoute) {
@@ -366,7 +424,8 @@ const pluginFetch = async (
   path: string,
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' = 'GET',
   body?: any,
-  siteOverride?: PluginSiteConfig
+  siteOverride?: PluginSiteConfig,
+  customTimeoutMs?: number
 ): Promise<any> => {
   const site = siteOverride || getSiteForOrder();
   const baseUrl = normalizeSiteUrl(site.url || getPluginUrl());
@@ -377,7 +436,9 @@ const pluginFetch = async (
     throw new Error(msg);
   }
 
-  // A write needs no cache reset: the next poll asks the plugin only for what changed (delta).
+  // Default generous timeouts so shared WordPress hosting doesn't abort mid-response
+  const defaultTimeout = customTimeoutMs ?? (method === 'GET' ? 18000 : 25000);
+  const probeTimeout = customTimeoutMs ?? (method === 'GET' ? 10000 : 25000);
 
   const isMixedContent =
     typeof window !== 'undefined' &&
@@ -387,12 +448,21 @@ const pluginFetch = async (
   let attempt: { ok: boolean; status: number; rawText: string; data: any } | null = null;
   let transportErr: any = null;
   const cachedTransport = siteTransportCache.get(baseUrl);
+  const effectiveCached =
+    cachedTransport && !(proxyUnavailable && cachedTransport.useProxy) ? cachedTransport : undefined;
 
   const isValidAttempt = (res: { ok: boolean; status: number; rawText: string; data: any } | null): boolean =>
     Boolean(res && res.ok && res.data !== null);
 
+  const shouldInvalidateTransport = (res: { ok: boolean; status: number; rawText: string; data: any } | null): boolean => {
+    if (!res) return false;
+    // Never wipe cached working transport on timeouts, rate limits, or transient 5xx hiccups
+    if (res.status === 408 || res.status === 429 || res.status >= 500) return false;
+    return res.status === 403 || res.status === 404 || (res.ok && res.rawText.trim() !== '' && res.data === null);
+  };
+
   // 0. Fast path: reuse the last transport known to work for this site (1 single HTTP round-trip)
-  if (cachedTransport && !(isMixedContent && !cachedTransport.useProxy)) {
+  if (effectiveCached && !(isMixedContent && !effectiveCached.useProxy)) {
     try {
       const fastRes = await executePluginHttp(
         baseUrl,
@@ -400,85 +470,100 @@ const pluginFetch = async (
         method,
         apiKey,
         body,
-        cachedTransport.useProxy,
-        cachedTransport.useRestRoute,
-        12000
+        effectiveCached.useProxy,
+        effectiveCached.useRestRoute,
+        defaultTimeout
       );
-      if (
-        isValidAttempt(fastRes) ||
-        (!fastRes.ok && fastRes.status !== 403 && fastRes.status !== 404 && fastRes.status < 500)
-      ) {
+      if (effectiveCached.useProxy && (fastRes.status === 404 || fastRes.status === 405)) {
+        proxyUnavailable = true;
+        siteTransportCache.delete(baseUrl);
+      } else if (isValidAttempt(fastRes)) {
+        attempt = fastRes;
+      } else if (shouldInvalidateTransport(fastRes)) {
+        siteTransportCache.delete(baseUrl);
         attempt = fastRes;
       } else {
-        // Cached route stopped returning valid JSON or hit 403/404/5xx -> re-probe below
-        siteTransportCache.delete(baseUrl);
+        // Real API response or transient 5xx/429 -> return without triggering a probe storm
         attempt = fastRes;
       }
     } catch (err) {
-      siteTransportCache.delete(baseUrl);
+      // Keep siteTransportCache intact on transient timeouts/network blips so the next poll stays on the fast path
       transportErr = err;
     }
   }
 
-  // 1. Try direct browser fetch first (unless http:// on https:// page or already succeeded via cached transport)
-  if (!isMixedContent && !attempt && (!cachedTransport || cachedTransport.useProxy || cachedTransport.useRestRoute)) {
+  // 1. Try direct browser fetch (unless http:// on https:// page or we already have an attempt)
+  if (!isMixedContent && !attempt && (!effectiveCached || effectiveCached.useProxy)) {
     try {
-      // Snappy 5s probe when transport isn't cached yet so CORS/WAF hangs fall back to proxy quickly
-      const directRes = await executePluginHttp(baseUrl, path, method, apiKey, body, false, false, 5000);
+      const directRes = await executePluginHttp(baseUrl, path, method, apiKey, body, false, false, probeTimeout);
       attempt = directRes;
       if (isValidAttempt(directRes)) {
         siteTransportCache.set(baseUrl, { useProxy: false, useRestRoute: false });
       }
     } catch (err) {
-      // Network/CORS/preflight error -> fall through to server proxy
       transportErr = err;
     }
   }
 
-  // 2. Fallback to Express /api/plugin-proxy on CORS/network failure, mixed-content, 403, 404, or non-JSON HTML
+  // 2. Fallback to Express /api/plugin-proxy ONLY when a backend proxy is available (never on GitHub Pages)
+  const isProxyMissingError = (res: { status: number; rawText: string; data: any }) =>
+    res.status === 405 || (res.status === 404 && !res.data);
+
+  const isTimeoutTransportErr =
+    transportErr?.name === 'AbortError' ||
+    transportErr?.name === 'TimeoutError' ||
+    /aborted|timed?\s*out/i.test(String(transportErr?.message || ''));
+
   const needsProxyRetry =
-    !attempt ||
-    (attempt.ok && attempt.rawText.trim() !== '' && attempt.data === null) ||
-    attempt.status === 403 ||
-    attempt.status === 404;
+    !proxyUnavailable &&
+    (!attempt ||
+      (attempt.ok && attempt.rawText.trim() !== '' && attempt.data === null) ||
+      attempt.status === 403 ||
+      attempt.status === 404) &&
+    (method === 'GET' ||
+      attempt !== null ||
+      isMixedContent ||
+      !isTimeoutTransportErr);
 
   if (needsProxyRetry) {
     try {
-      const proxyRes = await executePluginHttp(baseUrl, path, method, apiKey, body, true, false, 15000);
-      if (isValidAttempt(proxyRes)) {
+      const proxyRes = await executePluginHttp(baseUrl, path, method, apiKey, body, true, false, defaultTimeout);
+      if (isProxyMissingError(proxyRes)) {
+        // Remember that this host has no Express proxy so we never fire 405/404 again
+        proxyUnavailable = true;
+      } else if (isValidAttempt(proxyRes)) {
         attempt = proxyRes;
         siteTransportCache.set(baseUrl, { useProxy: true, useRestRoute: false });
       } else if (proxyRes.status === 404 || (proxyRes.ok && proxyRes.data === null)) {
         // 3. Fallback for WordPress Plain Permalinks (?rest_route=/aibd/v1/...)
-        const restRouteRes = await executePluginHttp(baseUrl, path, method, apiKey, body, true, true, 15000);
-        if (isValidAttempt(restRouteRes)) {
+        const restRouteRes = await executePluginHttp(baseUrl, path, method, apiKey, body, true, true, defaultTimeout);
+        if (isProxyMissingError(restRouteRes)) {
+          proxyUnavailable = true;
+        } else if (isValidAttempt(restRouteRes)) {
           attempt = restRouteRes;
           siteTransportCache.set(baseUrl, { useProxy: true, useRestRoute: true });
-        } else {
+        } else if (!attempt) {
           attempt = proxyRes;
         }
       } else if (!attempt || transportErr) {
         attempt = proxyRes;
       }
     } catch (proxyErr) {
-      if (!attempt) {
-        const msg = formatPluginFetchError(
-          transportErr || proxyErr,
-          'ওয়েবসাইটে সংযোগ করা যায়নি (URL বা সার্ভার চেক করুন)'
-        );
-        lastPluginError = msg;
-        throw new Error(msg);
+      if (!attempt && !transportErr) {
+        transportErr = proxyErr;
       }
     }
   }
 
-  // 4. Final fallback: direct browser ?rest_route= if proxy failed/was blocked and site is same/HTTPS
-  if (
+  // 4. Direct ?rest_route= fallback ONLY when WordPress actually returned 404 or non-JSON HTML (never on POST timeout)
+  const shouldTryDirectRestRoute =
     !isMixedContent &&
-    (!attempt || !attempt.ok || (attempt.rawText.trim() !== '' && attempt.data === null))
-  ) {
+    attempt !== null &&
+    (attempt.status === 404 || (attempt.ok && attempt.rawText.trim() !== '' && attempt.data === null));
+
+  if (shouldTryDirectRestRoute) {
     try {
-      const directRestRes = await executePluginHttp(baseUrl, path, method, apiKey, body, false, true, 6000);
+      const directRestRes = await executePluginHttp(baseUrl, path, method, apiKey, body, false, true, probeTimeout);
       if (isValidAttempt(directRestRes)) {
         attempt = directRestRes;
         siteTransportCache.set(baseUrl, { useProxy: false, useRestRoute: true });
@@ -489,16 +574,24 @@ const pluginFetch = async (
   }
 
   if (!attempt) {
-    const msg = formatPluginFetchError(transportErr, 'ওয়েবসাইট থেকে উত্তর পাওয়া যায়নি');
+    const msg = formatPluginFetchError(transportErr, 'ওয়েবসাইটে সংযোগ করা যায়নি (URL বা সার্ভার চেক করুন)');
     lastPluginError = msg;
     throw new Error(msg);
   }
 
   const { ok, status, rawText, data } = attempt;
   if (!ok) {
+    let cleanedRaw = '';
+    if (rawText) {
+      const stripped = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      // Deduplicate repeated nginx/apache titles like "405 Not Allowed 405 Not Allowed"
+      const parts = stripped.split(/(?<=\b(?:Allowed|Found|Forbidden|Error|Gateway|Unavailable|Timeout))\s+/i);
+      const uniqueParts = Array.from(new Set(parts.map((p) => p.trim()).filter(Boolean)));
+      cleanedRaw = uniqueParts.join(' ').slice(0, 140);
+    }
     const msg =
       (data && (data.message || data.error)) ||
-      (rawText ? rawText.replace(/<[^>]+>/g, ' ').trim().slice(0, 140) : '') ||
+      cleanedRaw ||
       `HTTP ${status}`;
     lastPluginError = msg;
     throw new Error(msg);
@@ -525,6 +618,35 @@ const pluginFetch = async (
     throw new Error(msg);
   }
   return data;
+};
+
+const isTransientNetworkError = (err: any): boolean => {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    err?.name === 'AbortError' ||
+    err?.name === 'TimeoutError' ||
+    /timeout|timed?\s*out|সাড়া দিতে দেরি|সংযোগ করা যায়নি|failed to fetch|network|fetch failed|econnreset|socket|http\s*(502|503|504)\b/.test(
+      msg
+    )
+  );
+};
+
+// Wrapper with a single automatic retry on transient network hiccups for read-only GET requests
+const pluginFetchWithRetry = async (
+  path: string,
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' = 'GET',
+  body?: any,
+  siteOverride?: PluginSiteConfig
+): Promise<any> => {
+  try {
+    return await pluginFetch(path, method, body, siteOverride);
+  } catch (err: any) {
+    if (method === 'GET' && !isHardAuthOrConfigError(err) && isTransientNetworkError(err)) {
+      await delayMs(350);
+      return pluginFetch(path, method, body, siteOverride);
+    }
+    throw err;
+  }
 };
 
 /** Last invoice list pushed to each site, so we only push when something changed. */
@@ -849,6 +971,11 @@ const syncSiteOrdersOnce = async (
   const key = getSiteCacheKey(site);
   let st = siteStates.get(key);
 
+  // Never hammer WordPress hosting with background polling while a user edit/update/delete is running
+  if (!force && st && isPluginMutationActive()) {
+    return { orders: st.list, changed: false };
+  }
+
   const full = async () => {
     const fresh = await fetchAllSiteOrders(site);
     siteStates.set(key, fresh);
@@ -903,7 +1030,7 @@ const syncSiteOrdersOnce = async (
   // The two safety-net checks (newest 100 orders / one older page) are big downloads: they run in the
   // background so a poll never waits for them. A change they find is reported on the very next poll.
   const kickBackground = () => {
-    if (st!.bgBusy) return;
+    if (st!.bgBusy || isPluginMutationActive()) return;
     const due = Date.now() - (st!.lastReconcileAt || 0) > 15000;
     st!.bgBusy = true;
     (due ? reconcileRecent() : sweepOlderPage())
@@ -1054,10 +1181,23 @@ export const pluginGetOrders = async (
     if (!activeSiteIds.has(id)) {
       siteSyncStatusMap.delete(id);
       siteFailureCounts.delete(id);
+      sitePollNextTryAt.delete(id);
     }
   });
 
-  const results = await Promise.allSettled(sites.map((site) => syncSiteOrders(site, forceRefresh)));
+  const nowStart = Date.now();
+  const results = await Promise.allSettled(
+    sites.map((site) => {
+      if (!forceRefresh) {
+        const nextTry = sitePollNextTryAt.get(site.id) || 0;
+        const cached = siteStates.get(getSiteCacheKey(site));
+        if (cached && nowStart < nextTry) {
+          return Promise.resolve({ orders: cached.list, changed: false });
+        }
+      }
+      return syncSiteOrders(site, forceRefresh);
+    })
+  );
 
   const mergedOrders: Order[] = [];
   const siteStatuses: SiteSyncStatus[] = [];
@@ -1073,6 +1213,7 @@ export const pluginGetOrders = async (
     const prevStatus = siteSyncStatusMap.get(site.id);
     if (r.status === 'fulfilled') {
       siteFailureCounts.set(site.id, 0);
+      sitePollNextTryAt.delete(site.id);
       mergedOrders.push(...r.value.orders);
       if (r.value.changed) anyChanged = true;
       const st: SiteSyncStatus = {
@@ -1093,6 +1234,10 @@ export const pluginGetOrders = async (
       siteFailureCounts.set(site.id, failCount);
       const errMsg = formatPluginFetchError(r.reason, 'সংযোগ ব্যর্থ হয়েছে');
       const isHardErr = isHardAuthOrConfigError(r.reason);
+      if (!isHardErr) {
+        const backoffMs = Math.min(30000, 5000 * Math.pow(2, Math.min(failCount - 1, 3)));
+        sitePollNextTryAt.set(site.id, now + backoffMs);
+      }
       // Keep previously cached orders for this site if a transient poll fails
       const cachedState = siteStates.get(getSiteCacheKey(site));
       const cachedList = cachedState?.list || [];
@@ -1100,11 +1245,11 @@ export const pluginGetOrders = async (
         mergedOrders.push(...cachedList);
       }
 
-      // Suppress transient errors so the app retries silently in the background without flashing error banners
+      // Suppress transient errors so the app retries silently in the background without flashing disconnected
       const shouldSuppressError =
         !isHardErr &&
-        ((cachedList.length > 0 && failCount < 5) ||
-          (!forceRefresh && cachedList.length === 0 && failCount < 3));
+        ((cachedList.length > 0 && failCount < 8) ||
+          (!forceRefresh && cachedList.length === 0 && failCount < 5));
 
       if (shouldSuppressError) {
         const st: SiteSyncStatus = {
@@ -1420,54 +1565,60 @@ export const pluginUndoSteadfast = async (orders: Order | Order[]) => {
   const updatedOrders: Order[] = [];
   const errors: string[] = [];
 
-  for (const o of list) {
-    const resolved = resolveWooId(o);
-    const wooId = resolved.wooId;
-    const site = resolved.site;
-    if (!wooId) {
-      errors.push(`অর্ডার #${o.id} এর WooCommerce আইডি পাওয়া যায়নি`);
-      continue;
-    }
+  beginPluginMutation();
+  try {
+    for (const o of list) {
+      touchPluginMutation();
+      const resolved = resolveWooId(o);
+      const wooId = resolved.wooId;
+      const site = resolved.site;
+      if (!wooId) {
+        errors.push(`অর্ডার #${o.id} এর WooCommerce আইডি পাওয়া যায়নি`);
+        continue;
+      }
 
-    let handled = false;
-    const attempts: Array<() => Promise<any>> = [
-      () => pluginFetch('steadfast/undo', 'POST', { ids: [wooId], id: wooId }, site),
-      () => pluginFetch('steadfast/remove', 'POST', { ids: [wooId], id: wooId }, site),
-      () =>
-        pluginFetch(
-          `orders/${wooId}`,
-          'POST',
-          {
-            steadfast_status: 'No Sellect',
-            courier_action: 'No Sellect',
-            courier_tab: 'ready_to_delivery',
-            tracking_code: '',
-          },
-          site
-        ),
-    ];
+      let handled = false;
+      const attempts: Array<() => Promise<any>> = [
+        () => pluginFetch('steadfast/undo', 'POST', { ids: [wooId], id: wooId }, site),
+        () => pluginFetch('steadfast/remove', 'POST', { ids: [wooId], id: wooId }, site),
+        () =>
+          pluginFetch(
+            `orders/${wooId}`,
+            'POST',
+            {
+              steadfast_status: 'No Sellect',
+              courier_action: 'No Sellect',
+              courier_tab: 'ready_to_delivery',
+              tracking_code: '',
+            },
+            site
+          ),
+      ];
 
-    for (const attempt of attempts) {
-      try {
-        const res = await attempt();
-        const fallback: Order = {
-          ...o,
-          steadfastStatus: 'No Sellect',
-          courierTab: 'ready_to_delivery',
-        };
-        const norm = res?.order ? normalizePluginOrder(res.order, fallback, site) : fallback;
-        remember(norm);
-        updatedOrders.push(norm);
-        handled = true;
-        break;
-      } catch (e: any) {
-        lastPluginError = e?.message || String(e);
+      for (const attempt of attempts) {
+        try {
+          const res = await attempt();
+          const fallback: Order = {
+            ...o,
+            steadfastStatus: 'No Sellect',
+            courierTab: 'ready_to_delivery',
+          };
+          const norm = res?.order ? normalizePluginOrder(res.order, fallback, site) : fallback;
+          remember(norm);
+          updatedOrders.push(norm);
+          handled = true;
+          break;
+        } catch (e: any) {
+          lastPluginError = e?.message || String(e);
+        }
+      }
+
+      if (!handled) {
+        errors.push(lastPluginError || `অর্ডার #${o.id} স্টেডফাস্ট থেকে সরানো যায়নি`);
       }
     }
-
-    if (!handled) {
-      errors.push(lastPluginError || `অর্ডার #${o.id} স্টেডফাস্ট থেকে সরানো যায়নি`);
-    }
+  } finally {
+    endPluginMutation();
   }
 
   return {
@@ -1509,10 +1660,17 @@ export const pluginSendSteadfast = async (
   const targetSiteId = parsedChoice.siteId;
 
   const groups = getCustomProductGroups();
-  await pluginSyncInvoiceMap(groups);
-
-  for (const { site, ids, byWooId } of bySite.values()) {
+  beginPluginMutation();
+  try {
     try {
+      await pluginSyncInvoiceMap(groups);
+    } catch {
+      // Never block sending parcels to courier if syncing invoice map has a transient hiccup
+    }
+
+    const SEND_CHUNK_SIZE = 5;
+
+    for (const { site, ids, byWooId } of bySite.values()) {
       // Preserve exact custom/multi-account key (e.g. steadfast_2) for its owning site;
       // for a different site in a multi-site batch, fall back to the provider key unless no scope was set.
       const siteCourierKey =
@@ -1520,88 +1678,105 @@ export const pluginSendSteadfast = async (
           ? rawChosenCourierKey
           : toPluginCourierKey(rawChosenCourierKey);
 
-      const invoicesById: Record<string, string> = {};
-      const recipientNamesById: Record<string, string> = {};
-      const uniqueInvoices = new Set<string>();
-      ids.forEach((wooId) => {
-        const orderObj = byWooId.get(wooId);
-        if (!orderObj) return;
-        const customInv = String(
-          (orderObj as any).courierInvoice || getOrderCourierInvoice(orderObj, groups) || ''
-        ).trim();
-        const effectiveInv = customInv || String(orderObj.id || wooId).replace(/^#/, '').trim();
-        if (customInv) {
-          invoicesById[String(wooId)] = customInv;
-          uniqueInvoices.add(customInv);
-        }
-        if (effectiveInv) {
-          recipientNamesById[String(wooId)] = formatCourierRecipientName(
-            orderObj.customerName,
-            effectiveInv
+      const chunks: number[][] = [];
+      for (let i = 0; i < ids.length; i += SEND_CHUNK_SIZE) {
+        chunks.push(ids.slice(i, i + SEND_CHUNK_SIZE));
+      }
+
+      for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+        const chunkIds = chunks[cIdx];
+        if (cIdx > 0) await delayMs(250);
+        touchPluginMutation();
+        try {
+          const invoicesById: Record<string, string> = {};
+          const recipientNamesById: Record<string, string> = {};
+          const uniqueInvoices = new Set<string>();
+          chunkIds.forEach((wooId) => {
+            const orderObj = byWooId.get(wooId);
+            if (!orderObj) return;
+            const customInv = String(
+              (orderObj as any).courierInvoice || getOrderCourierInvoice(orderObj, groups) || ''
+            ).trim();
+            const effectiveInv = customInv || String(orderObj.id || wooId).replace(/^#/, '').trim();
+            if (customInv) {
+              invoicesById[String(wooId)] = customInv;
+              uniqueInvoices.add(customInv);
+            }
+            if (effectiveInv) {
+              recipientNamesById[String(wooId)] = formatCourierRecipientName(
+                orderObj.customerName,
+                effectiveInv
+              );
+            }
+          });
+          const singleInvoice = uniqueInvoices.size === 1 ? Array.from(uniqueInvoices)[0] : undefined;
+
+          // Generous 60s timeout per 5-order batch so slow WordPress hosting doesn't abort mid-booking
+          const res = await pluginFetch(
+            'courier/send',
+            'POST',
+            {
+              ids: chunkIds,
+              courier: siteCourierKey,
+              ...(singleInvoice ? { invoice: singleInvoice } : {}),
+              ...(Object.keys(invoicesById).length > 0 ? { invoices: invoicesById } : {}),
+              ...(Object.keys(recipientNamesById).length > 0
+                ? { recipient_names: recipientNamesById, recipientNames: recipientNamesById }
+                : {}),
+              append_invoice_to_name: true,
+            },
+            site,
+            60000
           );
-        }
-      });
-      const singleInvoice = uniqueInvoices.size === 1 ? Array.from(uniqueInvoices)[0] : undefined;
+          lastRes = res;
 
-      const res = await pluginFetch(
-        'courier/send',
-        'POST',
-        {
-          ids,
-          courier: siteCourierKey,
-          ...(singleInvoice ? { invoice: singleInvoice } : {}),
-          ...(Object.keys(invoicesById).length > 0 ? { invoices: invoicesById } : {}),
-          ...(Object.keys(recipientNamesById).length > 0
-            ? { recipient_names: recipientNamesById, recipientNames: recipientNamesById }
-            : {}),
-          append_invoice_to_name: true,
-        },
-        site
-      );
-      lastRes = res;
+          const attachSentInvoice = (norm: Order, rawId: number): Order => {
+            const inv = invoicesById[String(rawId)];
+            if (inv && !norm.courierInvoice) {
+              return { ...norm, courierInvoice: inv };
+            }
+            return norm;
+          };
 
-      const attachSentInvoice = (norm: Order, rawId: number): Order => {
-        const inv = invoicesById[String(rawId)];
-        if (inv && !norm.courierInvoice) {
-          return { ...norm, courierInvoice: inv };
-        }
-        return norm;
-      };
-
-      if (res?.order) {
-        const rawId = Number(res.order.rowIndex ?? res.order.wooId ?? res.order.id ?? 0);
-        const norm = attachSentInvoice(normalizePluginOrder(res.order, byWooId.get(rawId), site), rawId);
-        remember(norm);
-        updatedOrders.push(norm);
-      }
-      if (Array.isArray(res?.orders)) {
-        res.orders.forEach((raw: any) => {
-          const rawId = Number(raw?.rowIndex ?? raw?.wooId ?? raw?.id ?? 0);
-          const norm = attachSentInvoice(normalizePluginOrder(raw, byWooId.get(rawId), site), rawId);
-          remember(norm);
-          updatedOrders.push(norm);
-        });
-      }
-      if (Array.isArray(res?.results)) {
-        res.results.forEach((item: any) => {
-          if (item?.order) {
-            const rawId = Number(item.order.rowIndex ?? item.order.wooId ?? item.order.id ?? 0);
-            const norm = attachSentInvoice(
-              normalizePluginOrder(item.order, byWooId.get(rawId), site),
-              rawId
-            );
+          if (res?.order) {
+            const rawId = Number(res.order.rowIndex ?? res.order.wooId ?? res.order.id ?? 0);
+            const norm = attachSentInvoice(normalizePluginOrder(res.order, byWooId.get(rawId), site), rawId);
             remember(norm);
             updatedOrders.push(norm);
           }
-        });
+          if (Array.isArray(res?.orders)) {
+            res.orders.forEach((raw: any) => {
+              const rawId = Number(raw?.rowIndex ?? raw?.wooId ?? raw?.id ?? 0);
+              const norm = attachSentInvoice(normalizePluginOrder(raw, byWooId.get(rawId), site), rawId);
+              remember(norm);
+              updatedOrders.push(norm);
+            });
+          }
+          if (Array.isArray(res?.results)) {
+            res.results.forEach((item: any) => {
+              if (item?.order) {
+                const rawId = Number(item.order.rowIndex ?? item.order.wooId ?? item.order.id ?? 0);
+                const norm = attachSentInvoice(
+                  normalizePluginOrder(item.order, byWooId.get(rawId), site),
+                  rawId
+                );
+                remember(norm);
+                updatedOrders.push(norm);
+              }
+            });
+          }
+          if (res && Array.isArray(res.errors) && res.errors.length) {
+            combinedErrors = [...combinedErrors, ...res.errors];
+          }
+        } catch (e: any) {
+          combinedErrors.push(e?.message || String(e));
+        }
       }
-      if (res && Array.isArray(res.errors) && res.errors.length) {
-        combinedErrors = [...combinedErrors, ...res.errors];
-      }
-    } catch (e: any) {
-      combinedErrors.push(e?.message || String(e));
     }
+  } finally {
+    endPluginMutation();
   }
+
   if (combinedErrors.length) {
     lastPluginError = combinedErrors.join(' | ');
     console.warn('Steadfast:', lastPluginError);
@@ -1614,6 +1789,48 @@ export const pluginSendSteadfast = async (
   };
 };
 
+const pruneDeletedOrderFromCaches = (site: PluginSiteConfig, wooId: number) => {
+  orderCache.delete(getCacheKey(site.id, wooId));
+  const stateKey = getSiteCacheKey(site);
+  const st = siteStates.get(stateKey);
+  if (st) {
+    let removed = false;
+    const idStr = String(wooId);
+    if (st.map.delete(idStr)) {
+      st.sig.delete(idStr);
+      removed = true;
+    } else {
+      Array.from(st.map.entries()).forEach(([k, ord]) => {
+        if (Number(ord?.rowIndex) === wooId) {
+          st.map.delete(k);
+          st.sig.delete(k);
+          removed = true;
+        }
+      });
+    }
+    if (removed) {
+      st.list = sortOrders(Array.from(st.map.values()));
+    }
+  }
+};
+
+const verifyOrderDeletedOnSite = async (site: PluginSiteConfig, wooId: number): Promise<boolean> => {
+  try {
+    const recent = await pluginFetchWithRetry('orders?page=1&per=100', 'GET', undefined, site);
+    const list = extractOrdersPayload(recent);
+    if (Array.isArray(list)) {
+      const stillPresent = list.some((raw: any) => {
+        const rid = Number(raw?.rowIndex ?? raw?.wooId ?? raw?.woo_id ?? raw?.order_id ?? raw?.id ?? 0);
+        return rid === wooId;
+      });
+      return !stillPresent;
+    }
+  } catch (err: any) {
+    if (/http\s*404\b|not found/i.test(String(err?.message || ''))) return true;
+  }
+  return false;
+};
+
 export const pluginDeleteOrder = async (
   order: Order
 ): Promise<{ success: boolean; message?: string }> => {
@@ -1622,25 +1839,71 @@ export const pluginDeleteOrder = async (
     return { success: false, message: 'WooCommerce অর্ডার আইডি পাওয়া যায়নি' };
   }
 
-  const attempts: Array<() => Promise<any>> = [
-    () => pluginFetch(`orders/${wooId}/delete`, 'POST', { force: false }, site),
-    () => pluginFetch(`orders/${wooId}`, 'DELETE', undefined, site),
-    () => pluginFetch(`orders/${wooId}?force=false`, 'DELETE', undefined, site),
-    () => pluginFetch(`orders/${wooId}`, 'POST', { status: 'trash', action: 'delete' }, site),
+  const baseUrl = normalizeSiteUrl(site.url || getPluginUrl());
+  const routeDefs: Array<{ idx: number; run: () => Promise<any> }> = [
+    { idx: 0, run: () => pluginFetch(`orders/${wooId}/delete`, 'POST', { force: false }, site) },
+    { idx: 1, run: () => pluginFetch(`orders/${wooId}`, 'DELETE', undefined, site) },
+    { idx: 2, run: () => pluginFetch(`orders/${wooId}?force=false`, 'DELETE', undefined, site) },
   ];
 
-  let lastErr = '';
-  for (const attempt of attempts) {
-    try {
-      const res = await attempt();
-      orderCache.delete(getCacheKey(site.id, wooId));
-      return { success: true, message: res?.message };
-    } catch (e: any) {
-      lastErr = e?.message || String(e);
-    }
-  }
+  // Try the cached working delete route first for this website
+  const cachedIdx = siteDeleteMethodCache.get(baseUrl);
+  const orderedRoutes =
+    cachedIdx !== undefined
+      ? [...routeDefs.filter((r) => r.idx === cachedIdx), ...routeDefs.filter((r) => r.idx !== cachedIdx)]
+      : routeDefs;
 
-  return { success: false, message: lastErr || 'WooCommerce থেকে অর্ডার ডিলিট করা যায়নি' };
+  beginPluginMutation();
+  try {
+    let lastErr = '';
+    for (const route of orderedRoutes) {
+      let retried = false;
+      for (;;) {
+        try {
+          const res = await route.run();
+          siteDeleteMethodCache.set(baseUrl, route.idx);
+          pruneDeletedOrderFromCaches(site, wooId);
+          return { success: true, message: res?.message };
+        } catch (e: any) {
+          const msg = String(e?.message || e || '');
+          lastErr = msg;
+
+          // If timeout/network blip occurred, check if the server already deleted the order
+          if (isTransientNetworkError(e)) {
+            const alreadyGone = await verifyOrderDeletedOnSite(site, wooId);
+            if (alreadyGone) {
+              siteDeleteMethodCache.set(baseUrl, route.idx);
+              pruneDeletedOrderFromCaches(site, wooId);
+              return { success: true, message: 'অর্ডারটি সার্ভার থেকে ডিলিট হয়েছে' };
+            }
+            if (!retried) {
+              retried = true;
+              await delayMs(400);
+              continue;
+            }
+            // Do not blindly spam other delete routes after a confirmed transient outage
+            return { success: false, message: lastErr || 'ওয়েবসাইটে সংযোগ করা যায়নি, আবার চেষ্টা করুন' };
+          }
+
+          // Clear stale cached route if plugin responded 404/405/no route
+          if (cachedIdx === route.idx && /404|405|no route|rest_no_route|not allowed/i.test(msg)) {
+            siteDeleteMethodCache.delete(baseUrl);
+          }
+
+          // Fall through to next delete route ONLY if this route doesn't exist / method isn't allowed
+          if (/404|405|no route|rest_no_route|not allowed/i.test(msg)) {
+            break;
+          }
+          // Real application error (e.g., auth/validation) — stop immediately
+          return { success: false, message: msg || 'WooCommerce থেকে অর্ডার ডিলিট করা যায়নি' };
+        }
+      }
+    }
+
+    return { success: false, message: lastErr || 'WooCommerce থেকে অর্ডার ডিলিট করা যায়নি' };
+  } finally {
+    endPluginMutation();
+  }
 };
 
 export const pluginDeleteCourierData = async (
@@ -1655,72 +1918,112 @@ export const pluginDeleteCourierData = async (
   let lastErr = '';
   let latestRes: any = null;
 
-  // 1. Try dedicated courier/steadfast delete or undo endpoints first
-  const endpointAttempts: Array<() => Promise<any>> = [
-    () =>
-      pluginFetch(
-        'courier/delete',
-        'POST',
-        { ids: [wooId], id: wooId, clear_courier_only: true },
-        site
-      ),
-    () => pluginFetch('steadfast/undo', 'POST', { ids: [wooId], id: wooId }, site),
-    () => pluginFetch('steadfast/remove', 'POST', { ids: [wooId], id: wooId }, site),
+  const baseUrl = normalizeSiteUrl(site.url || getPluginUrl());
+  const endpointDefs: Array<{ idx: number; run: () => Promise<any> }> = [
+    {
+      idx: 0,
+      run: () =>
+        pluginFetch(
+          'courier/delete',
+          'POST',
+          { ids: [wooId], id: wooId, clear_courier_only: true },
+          site
+        ),
+    },
+    { idx: 1, run: () => pluginFetch('steadfast/undo', 'POST', { ids: [wooId], id: wooId }, site) },
+    { idx: 2, run: () => pluginFetch('steadfast/remove', 'POST', { ids: [wooId], id: wooId }, site) },
   ];
 
-  for (const attempt of endpointAttempts) {
-    try {
-      latestRes = await attempt();
-      handled = true;
-      break;
-    } catch (e: any) {
-      lastErr = e?.message || String(e);
-    }
-  }
+  const cachedCourierDelIdx = siteCourierDeleteMethodCache.get(baseUrl);
+  const orderedEndpoints =
+    cachedCourierDelIdx !== undefined
+      ? [
+          ...endpointDefs.filter((r) => r.idx === cachedCourierDelIdx),
+          ...endpointDefs.filter((r) => r.idx !== cachedCourierDelIdx),
+        ]
+      : endpointDefs;
 
-  // 2. Also explicitly clear all courier meta fields on the order record itself
-  const clearCourierPayload = {
-    steadfast_status: 'No Sellect',
-    courier_action: 'No Sellect',
-    steadfast_action: 'No Sellect',
-    courier_tab: 'ready_to_delivery',
-    tracking_code: '',
-    courier_tracking_code: '',
-    steadfast_tracking_code: '',
-    steadfast_consignment_id: '',
-    consignment_id: '',
-    courier_id: '',
-    courier_status: '',
-    courier_name: '',
-    courier_label: '',
-    delivery_status: '',
-    delivery_amount: '',
-    delivery_charge: '',
-    cod_sent: '',
-    tracking_msg: '',
-    sf_updated: '',
-    courier_sent_at: '',
-    steadfast_sent_at: '',
-    clear_courier: true,
-  };
-
+  beginPluginMutation();
   try {
-    const orderRes = await pluginFetch(`orders/${wooId}`, 'POST', clearCourierPayload, site);
-    if (orderRes) latestRes = orderRes;
-    handled = true;
-  } catch (err: any) {
-    const msg = String(err?.message || '');
-    if (/404|405|no route|not allowed/i.test(msg)) {
+    // 1. Try cached/dedicated courier/steadfast delete or undo endpoints first
+    for (const ep of orderedEndpoints) {
       try {
-        const putRes = await pluginFetch(`orders/${wooId}`, 'PUT', clearCourierPayload, site);
-        if (putRes) latestRes = putRes;
+        latestRes = await ep.run();
+        siteCourierDeleteMethodCache.set(baseUrl, ep.idx);
         handled = true;
-      } catch (putErr: any) {
-        lastErr = putErr?.message || String(putErr);
+        break;
+      } catch (e: any) {
+        const msg = String(e?.message || e || '');
+        lastErr = msg;
+        if (cachedCourierDelIdx === ep.idx && /404|405|no route|rest_no_route|not allowed/i.test(msg)) {
+          siteCourierDeleteMethodCache.delete(baseUrl);
+        }
+        // Only try alternate endpoints if this route is missing — never spam after a timeout
+        if (!/404|405|no route|rest_no_route|not allowed/i.test(msg)) {
+          break;
+        }
+      }
+    }
+
+    // 2. Also explicitly clear all courier meta fields on the order record itself
+    const clearCourierPayload = {
+      steadfast_status: 'No Sellect',
+      courier_action: 'No Sellect',
+      steadfast_action: 'No Sellect',
+      courier_tab: 'ready_to_delivery',
+      tracking_code: '',
+      courier_tracking_code: '',
+      steadfast_tracking_code: '',
+      steadfast_consignment_id: '',
+      consignment_id: '',
+      courier_id: '',
+      courier_status: '',
+      courier_name: '',
+      courier_label: '',
+      delivery_status: '',
+      delivery_amount: '',
+      delivery_charge: '',
+      cod_sent: '',
+      tracking_msg: '',
+      sf_updated: '',
+      courier_sent_at: '',
+      steadfast_sent_at: '',
+      clear_courier: true,
+    };
+
+    if (!handled) {
+      try {
+        const orderRes = await pluginFetch(`orders/${wooId}`, 'POST', clearCourierPayload, site);
+        if (orderRes) latestRes = orderRes;
+        handled = true;
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        if (/404|405|no route|not allowed/i.test(msg)) {
+          try {
+            const putRes = await pluginFetch(`orders/${wooId}`, 'PUT', clearCourierPayload, site);
+            if (putRes) latestRes = putRes;
+            handled = true;
+          } catch (putErr: any) {
+            lastErr = putErr?.message || String(putErr);
+          }
+        } else {
+          lastErr = msg;
+        }
       }
     } else {
-      lastErr = msg;
+      // Dedicated endpoint succeeded: send one lightweight clear-meta sync only if response didn't already clear tracking
+      const resOrder = latestRes?.order;
+      if (!resOrder || resOrder.trackingCode || resOrder.tracking_code || resOrder.courierStatus) {
+        try {
+          const orderRes = await pluginFetch(`orders/${wooId}`, 'POST', clearCourierPayload, site);
+          if (orderRes) latestRes = orderRes;
+        } catch {
+          // Dedicated delete already succeeded on the plugin
+        }
+      }
     }
+  } finally {
+    endPluginMutation();
   }
 
   if (!handled) {
@@ -2086,9 +2389,60 @@ export const pluginGetCourierOrders = async (): Promise<CourierTabResult> => {
     return null;
   };
 
+  // While an edit/delete/send mutation is active, return cached courier lists immediately without hitting WP
+  if (isPluginMutationActive()) {
+    const cachedReady: Order[] = [];
+    const cachedToday: Order[] = [];
+    const cachedCouriersBySite: SiteCourierGroup[] = [];
+    const flatCouriers: CourierOption[] = [];
+    let anyCachedEndpoint = false;
+    sites.forEach((site) => {
+      const c = siteLastCourierTabCache.get(site.id);
+      if (!c) return;
+      if (c.fromEndpoint) anyCachedEndpoint = true;
+      cachedReady.push(...c.ready);
+      cachedToday.push(...c.today);
+      if (c.couriers.length > 0) {
+        cachedCouriersBySite.push({
+          siteId: site.id,
+          siteName: getSiteCourierGroupLabel(site),
+          siteUrl: site.url,
+          couriers: c.couriers,
+        });
+        flatCouriers.push(...c.couriers);
+      }
+    });
+    return {
+      fromPluginEndpoint: anyCachedEndpoint,
+      readyToDelivery: cachedReady,
+      todayEntry: cachedToday,
+      couriers: flatCouriers,
+      siteCouriers: cachedCouriersBySite,
+    };
+  }
+
   await Promise.allSettled(
     sites.map(async (site) => {
       let siteReadyCouriers: CourierOption[] = [];
+      const cachedTab = siteLastCourierTabCache.get(site.id);
+      const cachedMeta = siteMetaCourierCache.get(site.id);
+      const getMetaCouriers = async (): Promise<CourierOption[]> => {
+        if (cachedMeta && Date.now() - cachedMeta.fetchedAt < 60000) {
+          return cachedMeta.list;
+        }
+        try {
+          const meta = await pluginFetch('meta', 'GET', undefined, site);
+          const list = extractReadyCouriersForSite(
+            [meta?.sendCouriers, meta?.couriers, meta?.courier_accounts, meta?.courierAccounts],
+            site
+          );
+          siteMetaCourierCache.set(site.id, { list, fetchedAt: Date.now() });
+          return list;
+        } catch {
+          return cachedMeta?.list || [];
+        }
+      };
+
       try {
         const res = await pluginFetch('courier', 'GET', undefined, site);
         siteReadyCouriers = extractReadyCouriersForSite(
@@ -2107,30 +2461,40 @@ export const pluginGetCourierOrders = async (): Promise<CourierTabResult> => {
           site
         );
         const extracted = extractCourierListsFromRes(res, site);
+        // Fallback to cached /meta only if /courier had no courier list
+        if (siteReadyCouriers.length === 0) {
+          siteReadyCouriers = await getMetaCouriers();
+        }
         if (extracted) {
           anyMatchedEndpoint = true;
           readyAll.push(...extracted.ready);
           todayAll.push(...extracted.today);
-        }
-        // Fallback to /meta only if /courier had no courier list
-        if (siteReadyCouriers.length === 0) {
-          try {
-            const meta = await pluginFetch('meta', 'GET', undefined, site);
-            siteReadyCouriers = extractReadyCouriersForSite(
-              [meta?.sendCouriers, meta?.couriers, meta?.courier_accounts, meta?.courierAccounts],
-              site
-            );
-          } catch {}
+          siteLastCourierTabCache.set(site.id, {
+            ready: extracted.ready,
+            today: extracted.today,
+            couriers: siteReadyCouriers,
+            fromEndpoint: true,
+          });
+        } else if (cachedTab) {
+          if (cachedTab.fromEndpoint) anyMatchedEndpoint = true;
+          readyAll.push(...cachedTab.ready);
+          todayAll.push(...cachedTab.today);
+          siteLastCourierTabCache.set(site.id, {
+            ...cachedTab,
+            couriers: siteReadyCouriers.length > 0 ? siteReadyCouriers : cachedTab.couriers,
+          });
         }
       } catch {
-        // plugin older than 1.9.3: the app builds the lists from all orders
-        try {
-          const meta = await pluginFetch('meta', 'GET', undefined, site);
-          siteReadyCouriers = extractReadyCouriersForSite(
-            [meta?.sendCouriers, meta?.couriers, meta?.courier_accounts, meta?.courierAccounts],
-            site
-          );
-        } catch {}
+        // Keep last known Ready/Today lists during transient hiccups instead of flashing 0 orders
+        if (cachedTab) {
+          if (cachedTab.fromEndpoint) anyMatchedEndpoint = true;
+          readyAll.push(...cachedTab.ready);
+          todayAll.push(...cachedTab.today);
+        }
+        siteReadyCouriers = await getMetaCouriers();
+        if (siteReadyCouriers.length === 0 && cachedTab?.couriers?.length) {
+          siteReadyCouriers = cachedTab.couriers;
+        }
       }
       couriersBySiteId.set(site.id, siteReadyCouriers);
     })

@@ -52,7 +52,7 @@ import {
   resolveOrderToProductGroup,
   resolveOrderToProductGroupAuto,
 } from '../services/productConfig';
-import { groupItemsByDate } from '../utils/dateGrouping';
+import { groupItemsByDate, extractTimeFromString, getOrderDisplayTime } from '../utils/dateGrouping';
 
 /**
  * Matches an order's product or variant against the selected product filter
@@ -579,14 +579,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     return 'bg-[#152544] text-[#93c5fd] border-[#1e3d70]';
   };
 
-  // Toggle 3: Status (Column J) Styles matching Google Sheet colors
+  // Toggle 3: Status (Column J) Styles — soft, eye-friendly faded colors; Delivered/Completed kept original blue
   const getStatusBadgeStyle = (status: string) => {
     const s = (status || '').toLowerCase();
     if (s.includes('incomp') || s.includes('ইনকমপ্লিট')) {
       return {
         label: status || 'Incomplete',
-        badge: 'bg-[#3d2410] text-[#fdba74] border-[#683c16]',
-        dot: 'bg-[#fb923c]',
+        badge: 'bg-orange-500/10 text-orange-300/80 border-orange-500/20',
+        dot: 'bg-orange-400/75',
       };
     }
     if (s.includes('comp') || s.includes('deliv') || s.includes('ডেলিভার্ড')) {
@@ -599,42 +599,49 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     if (s.includes('proc') || s.includes('প্রসেসিং') || s.replace(/[\s_-]+/g, '').includes('autosave')) {
       return {
         label: s.replace(/[\s_-]+/g, '').includes('autosave') ? 'Procecing' : status || 'Procecing',
-        badge: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
-        dot: 'bg-emerald-400',
+        badge: 'bg-emerald-500/10 text-emerald-300/80 border-emerald-500/20',
+        dot: 'bg-emerald-400/75',
       };
     }
     if (s.includes('hold') || s.includes('হোল্ড')) {
       return {
         label: status || 'Hold',
-        badge: 'bg-[#3f2911] text-[#fbbf24] border-[#6b471d]',
-        dot: 'bg-[#fbbf24]',
+        badge: 'bg-amber-500/10 text-amber-300/80 border-amber-500/20',
+        dot: 'bg-amber-400/75',
+      };
+    }
+    if (s.includes('confirm') || s.includes('কনফার্ম')) {
+      return {
+        label: status || 'Confirm',
+        badge: 'bg-yellow-500/10 text-yellow-200/80 border-yellow-500/20',
+        dot: 'bg-yellow-300/75',
       };
     }
     if (s.includes('cancel') || s.includes('বাতিল') || s.includes('ক্যান্সেল')) {
       return {
         label: status || 'Cancel',
-        badge: 'bg-[#1e293b] text-[#cbd5e1] border-[#334155]',
-        dot: 'bg-[#94a3b8]',
+        badge: 'bg-slate-500/10 text-slate-300/80 border-slate-500/20',
+        dot: 'bg-slate-400/75',
       };
     }
     if (s.includes('review') || s.includes('রিভিউ')) {
       return {
         label: status || 'In Review',
-        badge: 'bg-[#1e1b4b] text-[#c7d2fe] border-[#4338ca]',
-        dot: 'bg-[#818cf8]',
+        badge: 'bg-indigo-500/10 text-indigo-300/80 border-indigo-500/20',
+        dot: 'bg-indigo-400/75',
       };
     }
     if (s.includes('part') || s.includes('আংশিক')) {
       return {
         label: status || 'Partial',
-        badge: 'bg-[#134e4a] text-[#5eead4] border-[#0f766e]',
-        dot: 'bg-[#2dd4bf]',
+        badge: 'bg-teal-500/10 text-teal-300/80 border-teal-500/20',
+        dot: 'bg-teal-400/75',
       };
     }
     return {
       label: status || 'Pending',
-      badge: 'bg-[#35270f] text-[#fde047] border-[#594215]',
-      dot: 'bg-[#fde047]',
+      badge: 'bg-cyan-500/10 text-cyan-300/80 border-cyan-500/20',
+      dot: 'bg-cyan-400/75',
     };
   };
 
@@ -1068,7 +1075,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
         {/* Top Status Tabs with Counter Badges - Swipeable on mobile */}
         <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none -mx-1 px-1">
-          {(['All', 'Processing', 'On hold', 'Completed', 'Cancelled', 'Pending'] as const).map((filter) => {
+          {(['All', 'Processing', 'On hold', 'Pending', 'Completed', 'Cancelled'] as const).map((filter) => {
             const isActive = activeFilter === filter;
             const count = filterCounts[filter] || 0;
             const showCount = filter !== 'All' && filter !== 'Completed';
@@ -1237,14 +1244,23 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       {/* Upper Section: Top Two Lines on Left (Date/Website + Customer Name) | Actions Vertically Centered on Right */}
                       <div className="flex items-center justify-between gap-2">
                         <div className="min-w-0 flex-1 flex flex-col justify-center gap-0.5">
-                          {/* Top Meta Row: Date */}
-                          {order.date && (
-                            <div className="flex items-center gap-1.5 flex-nowrap min-w-0">
-                              <span className="text-[11px] text-gray-500/90 font-mono leading-tight shrink-0 whitespace-nowrap select-none">
-                                {order.date}
-                              </span>
-                            </div>
-                          )}
+                          {/* Top Meta Row: Date & Time */}
+                          {(() => {
+                            const orderTimeLabel = getOrderDisplayTime(order as any);
+                            const dateHasTime = Boolean(extractTimeFromString(order.date));
+                            const displayDateTime =
+                              order.date && orderTimeLabel && !dateHasTime
+                                ? `${order.date} • ${orderTimeLabel}`
+                                : order.date || orderTimeLabel;
+                            if (!displayDateTime) return null;
+                            return (
+                              <div className="flex items-center gap-1.5 flex-nowrap min-w-0">
+                                <span className="text-[11px] text-gray-500/90 font-mono leading-tight shrink-0 whitespace-nowrap select-none">
+                                  {displayDateTime}
+                                </span>
+                              </div>
+                            );
+                          })()}
 
                           {/* Customer Name */}
                           <span className="font-semibold text-gray-100 text-[15px] sm:text-base truncate block leading-tight">
@@ -1325,7 +1341,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                               return (
                                 <div className="flex items-center gap-1.5 min-w-0">
                                   <span
-                                    className="shrink-0 text-[10px] sm:text-[11px] font-mono font-semibold px-1.5 py-0.5 rounded border bg-amber-950/50 text-amber-300 border-amber-600/40 leading-tight"
+                                    className="shrink-0 text-[10px] sm:text-[11px] font-mono font-semibold px-1.5 py-0.5 rounded border bg-amber-500/10 text-amber-300/75 border-amber-500/20 leading-tight"
                                     title="কোনো মূল প্রোডাক্টে যুক্ত নয় — অটোমেটিক্যালি No Sellect"
                                   >
                                     No Sellect
@@ -1358,7 +1374,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                                   type="button"
                                   disabled
                                   onClick={(e) => e.stopPropagation()}
-                                  className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 sm:px-2 sm:py-1 rounded-md bg-[#1d2030] text-purple-300 border border-purple-500/35 text-[10px] sm:text-[11px] font-semibold leading-none"
+                                  className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 sm:px-2 sm:py-1 rounded-md bg-[#1d2030]/80 text-purple-300/75 border border-purple-500/20 text-[10px] sm:text-[11px] font-semibold leading-none"
                                 >
                                   <Loader2 className="w-3 h-3 animate-spin" />
                                   <span>চেক হচ্ছে...</span>
@@ -1391,12 +1407,12 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
                               const badgeColors =
                                 total === 0
-                                  ? 'bg-[#1d2030] hover:bg-[#272b40] text-gray-300 border-[#353a54]'
+                                  ? 'bg-[#1d2030]/75 hover:bg-[#272b40]/80 text-gray-300/80 border-[#353a54]/70'
                                   : rate >= 70
-                                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/40'
+                                  ? 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300/80 border-emerald-500/20'
                                   : rate >= 40
-                                  ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/40'
-                                  : 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border-rose-500/40';
+                                  ? 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300/80 border-amber-500/20'
+                                  : 'bg-rose-500/10 hover:bg-rose-500/20 text-rose-300/80 border-rose-500/20';
 
                               return (
                                 <button
@@ -1419,7 +1435,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                               <button
                                 type="button"
                                 onClick={(e) => handleInlineCourierClick(e, order, orderKey)}
-                                className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 sm:px-2 sm:py-1 rounded-md bg-[#1d2030] hover:bg-purple-600/30 text-purple-300 border border-purple-500/35 text-[10px] sm:text-[11px] font-semibold leading-none transition-all cursor-pointer active:scale-95"
+                                className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 sm:px-2 sm:py-1 rounded-md bg-[#1d2030]/75 hover:bg-purple-600/20 text-purple-300/75 border border-purple-500/20 text-[10px] sm:text-[11px] font-semibold leading-none transition-all cursor-pointer active:scale-95"
                                 title="কুরিয়ার হিস্ট্রি চেক করুন"
                               >
                                 <Truck className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
