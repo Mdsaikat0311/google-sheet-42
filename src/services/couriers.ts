@@ -221,6 +221,13 @@ export const saveSavedCouriers = (couriers: SavedCourierConfig[]): SavedCourierC
 
 export const fetchServerCouriers = async (): Promise<SavedCourierConfig[]> => {
   const local = getSavedCouriers();
+  if (
+    typeof window !== 'undefined' &&
+    (window.location.hostname.toLowerCase().endsWith('.github.io') ||
+      window.location.protocol === 'file:')
+  ) {
+    return local;
+  }
   try {
     const res = await fetch('/api/couriers/config', { cache: 'no-store' });
     if (!res.ok) return local;

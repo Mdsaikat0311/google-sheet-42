@@ -86,6 +86,7 @@ import {
   savePluginSites,
   SiteSyncStatus,
   getLastSiteSyncStatuses,
+  getCachedPluginCourierTab,
   PLUGIN_SITES_CHANGED_EVENT,
   PLUGIN_SITE_STATUS_EVENT,
   beginPluginMutation,
@@ -139,6 +140,7 @@ import {
   backupAllToFirestoreNow,
   resetUserFirestoreSyncCache,
 } from './services/firestoreBackup';
+import { isFirestoreOfflineError } from './services/firebase';
 import { DashboardHome } from './components/DashboardHome';
 import { OrdersView } from './components/OrdersView';
 import { ReportsView } from './components/ReportsView';
@@ -205,7 +207,9 @@ export default function App() {
   );
   const [pluginSitesTick, setPluginSitesTick] = useState(0);
   const [orderOverridesTick, setOrderOverridesTick] = useState(0);
+  const [cloudRetryTick, setCloudRetryTick] = useState(0);
   const cloudHydratedSessionRef = useRef<string | null>(null);
+  const cloudRetryCountRef = useRef<number>(0);
   const isCloudHydratingRef = useRef<boolean>(false);
   const lastFirestoreErrorToastRef = useRef<number>(0);
 
@@ -280,7 +284,9 @@ export default function App() {
     localStorage.setItem('app_orders', JSON.stringify(orders));
   }, [orders]);
 
-  const [pluginCourierTab, setPluginCourierTab] = useState<CourierTabResult | null>(null);
+  const [pluginCourierTab, setPluginCourierTab] = useState<CourierTabResult | null>(() =>
+    getCachedPluginCourierTab()
+  );
   const [siteSyncStatuses, setSiteSyncStatuses] = useState<Record<string, SiteSyncStatus>>(() =>
     getLastSiteSyncStatuses()
   );
@@ -757,6 +763,10 @@ export default function App() {
   };
 
   const reportFirestoreBackupError = (err: unknown) => {
+    if (isFirestoreOfflineError(err)) {
+      console.warn('Firestore offline; local data is active and cloud sync will retry automatically.');
+      return;
+    }
     console.warn('Firestore backup warning:', err);
     const now = Date.now();
     if (now - lastFirestoreErrorToastRef.current < 60000) return;
@@ -943,12 +953,19 @@ export default function App() {
 
   // Real-time listener for Sheet 3, Sheet 4, List Sheet & Plugin Orders (Google Sheet order reading is disabled)
   useEffect(() => {
-    loadListNamesLive(spreadsheetId, accessToken);
-    loadSourcesLive(spreadsheetId, accessToken);
-    loadSheet3StockLive(spreadsheetId);
-    loadSheet4DataLive(spreadsheetId, accessToken);
+    const loadSheetsNow = () => {
+      loadListNamesLive(spreadsheetId, accessToken);
+      loadSourcesLive(spreadsheetId, accessToken);
+      loadSheet3StockLive(spreadsheetId);
+      loadSheet4DataLive(spreadsheetId, accessToken);
+    };
+    let initialSheetTimer: number | null = null;
     if (isPluginMode()) {
+      // Connect to WooCommerce plugin FIRST on cold open; defer secondary Google Sheet reads by 1.5s
       syncWithSheet(spreadsheetId, accessToken, orderSheetTab, true);
+      initialSheetTimer = window.setTimeout(loadSheetsNow, 1500);
+    } else {
+      loadSheetsNow();
     }
     // Unified 5-second real-time poll: orders delta every 5s, courier list every 10s (immediately on order changes),
     // cached courier history every 15s. Keeps WordPress hosting fast and prevents disconnect/reconnect storms.
@@ -1001,6 +1018,9 @@ export default function App() {
 
     return () => {
       clearInterval(interval);
+      if (initialSheetTimer !== null) {
+        window.clearTimeout(initialSheetTimer);
+      }
       if (silentRetryTimerRef.current !== null) {
         window.clearTimeout(silentRetryTimerRef.current);
         silentRetryTimerRef.current = null;
@@ -1075,6 +1095,7 @@ export default function App() {
   useEffect(() => {
     if (!authReady || !firebaseUser) {
       cloudHydratedSessionRef.current = null;
+      cloudRetryCountRef.current = 0;
       return;
     }
 
@@ -1083,6 +1104,7 @@ export default function App() {
     cloudHydratedSessionRef.current = sessionKey;
 
     let cancelled = false;
+    let retryTimer: number | null = null;
     isCloudHydratingRef.current = true;
 
     (async () => {
@@ -1200,11 +1222,14 @@ export default function App() {
           const hasConfiguredSites = effectiveSites.some((x) => x.url || x.key || x.name);
 
           if (hasConfiguredSites) {
-            savePluginSites(effectiveSites);
+            const sitesChangedLocally = JSON.stringify(localSites) !== JSON.stringify(effectiveSites);
+            if (sitesChangedLocally) {
+              savePluginSites(effectiveSites);
+            }
             if (JSON.stringify(cloud.websites || []) !== JSON.stringify(effectiveSites)) {
               await syncWebsitesToFirestore(firebaseUser, effectiveSites, localSettings, true);
             }
-            if (isPluginMode()) {
+            if (sitesChangedLocally && isPluginMode()) {
               syncWithSheet(s.spreadsheetId || spreadsheetId, accessToken, s.orderSheetTab || orderSheetTab, true);
             }
           }
@@ -1270,17 +1295,44 @@ export default function App() {
             true
           );
         }
+        cloudRetryCountRef.current = 0;
       } catch (err) {
-        reportFirestoreBackupError(err);
+        if (isFirestoreOfflineError(err)) {
+          cloudHydratedSessionRef.current = null;
+          reportFirestoreBackupError(err);
+          if (
+            !cancelled &&
+            cloudRetryCountRef.current < 3 &&
+            (typeof navigator === 'undefined' || navigator.onLine !== false)
+          ) {
+            cloudRetryCountRef.current += 1;
+            const delayMs = 8000 * cloudRetryCountRef.current;
+            retryTimer = window.setTimeout(() => {
+              setCloudRetryTick((t) => t + 1);
+            }, delayMs);
+          }
+        } else {
+          reportFirestoreBackupError(err);
+        }
       } finally {
         isCloudHydratingRef.current = false;
       }
     })();
 
+    const handleOnline = () => {
+      if (cloudHydratedSessionRef.current !== sessionKey) {
+        cloudRetryCountRef.current = 0;
+        setCloudRetryTick((t) => t + 1);
+      }
+    };
+    window.addEventListener('online', handleOnline);
+
     return () => {
       cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      window.removeEventListener('online', handleOnline);
     };
-  }, [authReady, firebaseUser?.uid, verifyRefreshTick]);
+  }, [authReady, firebaseUser?.uid, verifyRefreshTick, cloudRetryTick]);
 
   // Persist backedUpCalendarDays to localStorage continuously so calendar dates & products never vanish
   useEffect(() => {
@@ -1683,7 +1735,19 @@ export default function App() {
         ),
       ]);
       if (courierTimedOut) {
-        courierPromise.then(() => refreshPluginCourierTab());
+        // Apply the in-flight courier response when it finishes instead of firing a second duplicate HTTP request
+        courierPromise.then((lateRes) => {
+          if (!lateRes) return;
+          const filteredLate: CourierTabResult = {
+            ...lateRes,
+            readyToDelivery: lateRes.readyToDelivery.filter((o) => !isRecentlyDeletedOrder(o)),
+            todayEntry: lateRes.todayEntry.filter((o) => !isRecentlyDeletedOrder(o)),
+          };
+          setPluginCourierTab((prev) => {
+            if (!filteredLate.fromPluginEndpoint && prev?.fromPluginEndpoint) return prev;
+            return reconcileCourierTabWithOrders(filteredLate, ordersRef.current);
+          });
+        });
       }
 
       const sheetResult = ordersSettled.value;
@@ -1702,11 +1766,11 @@ export default function App() {
           silentRetryTimerRef.current = null;
         }
       } else if (silentRetryTimerRef.current === null && !document.hidden) {
-        const delay = Math.min(10000, 2500 * Math.pow(2, silentRetryAttemptRef.current));
+        const delay = Math.min(20000, 5000 * Math.pow(2, silentRetryAttemptRef.current));
         silentRetryAttemptRef.current = Math.min(silentRetryAttemptRef.current + 1, 2);
         silentRetryTimerRef.current = window.setTimeout(() => {
           silentRetryTimerRef.current = null;
-          if (!document.hidden && isPluginMode()) {
+          if (!document.hidden && isPluginMode() && !isPluginMutationActive()) {
             syncWithSheet(targetSpreadsheetId, targetToken, targetTab, true);
           }
         }, delay);
@@ -1813,7 +1877,10 @@ export default function App() {
 
           const remoteKeySet = new Set(finalMergedOrders.map((o) => getOrderCompositeKey(o)));
           prevOrders.forEach((po) => {
-            if (po.isLocalOrder && !remoteKeySet.has(getOrderCompositeKey(po)) && !isRecentlyDeletedOrder(po)) {
+            const pk = getOrderCompositeKey(po);
+            if (remoteKeySet.has(pk) || isRecentlyDeletedOrder(po)) return;
+            // While older pages backfill in the background on cold start, keep cached older orders visible
+            if (po.isLocalOrder || sheetResult.isBackfilling) {
               finalMergedOrders.push(applyOrderProductOverride(po, customProductGroups));
             }
           });

@@ -12,7 +12,25 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import {
+  db,
+  handleFirestoreError,
+  isFirestoreOfflineError,
+  FirestoreOfflineError,
+  OperationType,
+} from './firebase';
+
+const reportFirestoreOrOfflineError = (
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never => {
+  if (isFirestoreOfflineError(error)) {
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new FirestoreOfflineError(msg, operationType, path);
+  }
+  handleFirestoreError(error, operationType, path);
+};
 import { Order, Product, StockMovementLog } from '../types';
 import { PluginSiteConfig } from './plugin';
 import {
@@ -548,7 +566,7 @@ const upsertDocSafely = async (
         knownSet.add(id);
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, path);
+      reportFirestoreOrOfflineError(error, OperationType.GET, path);
     }
   }
 
@@ -580,7 +598,7 @@ const upsertDocSafely = async (
       knownSet.add(id);
     }
   } catch (error) {
-    handleFirestoreError(
+    reportFirestoreOrOfflineError(
       error,
       exists ? OperationType.UPDATE : OperationType.CREATE,
       path
@@ -607,7 +625,7 @@ export const ensureUserWorkspaceDoc = async (
     try {
       snap = await getDoc(docRef);
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, path);
+      reportFirestoreOrOfflineError(error, OperationType.GET, path);
     }
 
     if (snap.exists()) {
@@ -626,7 +644,7 @@ export const ensureUserWorkspaceDoc = async (
       track.lastHashes.workspace = JSON.stringify(payload);
       return true;
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, path);
+      reportFirestoreOrOfflineError(error, OperationType.CREATE, path);
     }
   })();
 
@@ -650,7 +668,19 @@ export const hydrateUserWorkspaceFromFirestore = async (
   try {
     userSnap = await getDoc(userDocRef);
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, userPath);
+    if (
+      isFirestoreOfflineError(error) &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      try {
+        userSnap = await getDoc(userDocRef);
+      } catch (retryError) {
+        reportFirestoreOrOfflineError(retryError, OperationType.GET, userPath);
+      }
+    } else {
+      reportFirestoreOrOfflineError(error, OperationType.GET, userPath);
+    }
   }
 
   if (!userSnap.exists()) {
@@ -678,19 +708,19 @@ export const hydrateUserWorkspaceFromFirestore = async (
 
   const [groupsSnap, sitesSnap, calSnap, ovSnap, moSnap] = await Promise.all([
     getDocs(query(collection(db, groupsPath), where('ownerId', '==', user.uid), limit(200))).catch((err) =>
-      handleFirestoreError(err, OperationType.LIST, groupsPath)
+      reportFirestoreOrOfflineError(err, OperationType.LIST, groupsPath)
     ),
     getDocs(query(collection(db, sitesPath), where('ownerId', '==', user.uid), limit(50))).catch((err) =>
-      handleFirestoreError(err, OperationType.LIST, sitesPath)
+      reportFirestoreOrOfflineError(err, OperationType.LIST, sitesPath)
     ),
     getDocs(query(collection(db, calPath), where('ownerId', '==', user.uid), limit(365))).catch((err) =>
-      handleFirestoreError(err, OperationType.LIST, calPath)
+      reportFirestoreOrOfflineError(err, OperationType.LIST, calPath)
     ),
     getDocs(query(collection(db, ovPath), where('ownerId', '==', user.uid), limit(300))).catch((err) =>
-      handleFirestoreError(err, OperationType.LIST, ovPath)
+      reportFirestoreOrOfflineError(err, OperationType.LIST, ovPath)
     ),
     getDocs(query(collection(db, moPath), where('ownerId', '==', user.uid), limit(300))).catch((err) =>
-      handleFirestoreError(err, OperationType.LIST, moPath)
+      reportFirestoreOrOfflineError(err, OperationType.LIST, moPath)
     ),
   ]);
 
@@ -840,7 +870,7 @@ export const syncWorkspaceSettingsToFirestore = async (
     });
     track.lastHashes.workspace = hash;
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    reportFirestoreOrOfflineError(error, OperationType.UPDATE, path);
   }
 };
 
@@ -891,7 +921,7 @@ export const syncProductGroupsToFirestore = async (
         await deleteDoc(doc(db, basePath, existingId));
         track.productGroupIds.delete(existingId);
       } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, `${basePath}/${existingId}`);
+        reportFirestoreOrOfflineError(error, OperationType.DELETE, `${basePath}/${existingId}`);
       }
     }
   }
@@ -960,7 +990,7 @@ export const syncWebsitesToFirestore = async (
         await deleteDoc(doc(db, basePath, existingId));
         track.websiteIds.delete(existingId);
       } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, `${basePath}/${existingId}`);
+        reportFirestoreOrOfflineError(error, OperationType.DELETE, `${basePath}/${existingId}`);
       }
     }
   }
@@ -1106,7 +1136,7 @@ export const syncOrderOverridesToFirestore = async (
         await deleteDoc(doc(db, basePath, existingId));
         track.overrideDocIds.delete(existingId);
       } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, `${basePath}/${existingId}`);
+        reportFirestoreOrOfflineError(error, OperationType.DELETE, `${basePath}/${existingId}`);
       }
     }
   }
@@ -1180,7 +1210,7 @@ export const syncManualOrdersToFirestore = async (
         await deleteDoc(doc(db, basePath, existingId));
         track.manualOrderDocIds.delete(existingId);
       } catch (error) {
-        handleFirestoreError(error, OperationType.DELETE, `${basePath}/${existingId}`);
+        reportFirestoreOrOfflineError(error, OperationType.DELETE, `${basePath}/${existingId}`);
       }
     }
   }

@@ -238,7 +238,53 @@ interface SiteState {
   lastSweepAt: number;          // last older-page sweep timestamp
   dirty?: boolean;              // background check found a change; report it on the next poll
   bgBusy?: boolean;             // a background check is running
+  isBackfilling?: boolean;      // cold-start page 1 loaded; older pages 2..N still loading in background
 }
+
+const createPersistentMap = <V>(storageKey: string): Map<string, V> => {
+  const map = new Map<string, V>();
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          Object.entries(parsed).forEach(([k, v]) => {
+            if (v !== undefined) map.set(k, v as V);
+          });
+        }
+      }
+    } catch {
+      /* ignore corrupt cache */
+    }
+  }
+  const persist = () => {
+    if (typeof window === 'undefined') return;
+    try {
+      const obj: Record<string, V> = {};
+      map.forEach((v, k) => {
+        obj[k] = v;
+      });
+      localStorage.setItem(storageKey, JSON.stringify(obj));
+    } catch {
+      /* ignore storage quota errors */
+    }
+  };
+  const origSet = map.set.bind(map);
+  const origDelete = map.delete.bind(map);
+  map.set = (key: string, value: V) => {
+    const res = origSet(key, value);
+    persist();
+    return res;
+  };
+  map.delete = (key: string) => {
+    const res = origDelete(key);
+    if (res) persist();
+    return res;
+  };
+  return map;
+};
+
 const siteStates = new Map<string, SiteState>();
 const siteSyncStatusMap = new Map<string, SiteSyncStatus>();
 const siteFailureCounts = new Map<string, number>();
@@ -247,17 +293,57 @@ const sitePollNextTryAt = new Map<string, number>();
 // Cache /meta courier list per site for 60s so /courier polling doesn't repeatedly hit /meta
 const siteMetaCourierCache = new Map<string, { list: CourierOption[]; fetchedAt: number }>();
 
-// Remember the working transport per website URL so polls never waste 5–15s re-probing blocked direct CORS/routes
-const siteTransportCache = new Map<string, { useProxy: boolean; useRestRoute: boolean }>();
-// Remember the working delete endpoint index per website URL so deletes don't hit 404/405 routes repeatedly
-const siteDeleteMethodCache = new Map<string, number>();
-// Remember the working courier-data delete endpoint index per website URL
-const siteCourierDeleteMethodCache = new Map<string, number>();
-// Preserve last known /courier tab data per site so transient timeouts never blank Ready/Today lists to 0
-const siteLastCourierTabCache = new Map<
-  string,
-  { ready: Order[]; today: Order[]; couriers: CourierOption[]; fromEndpoint: boolean }
->();
+// Persisted working transport per website URL so cold opens jump straight to the working route (no 5–15s probe delay)
+const siteTransportCache = createPersistentMap<{ useProxy: boolean; useRestRoute: boolean }>(
+  'aibd_plugin_transport_v1'
+);
+// Persisted working delete endpoint index per website URL so deletes don't hit 404/405 routes repeatedly
+const siteDeleteMethodCache = createPersistentMap<number>('aibd_plugin_delete_route_v1');
+// Persisted working courier-data delete endpoint index per website URL
+const siteCourierDeleteMethodCache = createPersistentMap<number>('aibd_plugin_courier_del_route_v1');
+// Preserve last known /courier tab data per site across reloads so cold opens never flash 0 orders
+const siteLastCourierTabCache = createPersistentMap<{
+  ready: Order[];
+  today: Order[];
+  couriers: CourierOption[];
+  fromEndpoint: boolean;
+}>('aibd_courier_tab_cache_v1');
+
+export const getCachedPluginCourierTab = (): CourierTabResult | null => {
+  const sites = getActivePluginSites();
+  if (sites.length === 0) return null;
+  const cachedReady: Order[] = [];
+  const cachedToday: Order[] = [];
+  const cachedCouriersBySite: SiteCourierGroup[] = [];
+  const flatCouriers: CourierOption[] = [];
+  let anyCachedEndpoint = false;
+  sites.forEach((site) => {
+    const c = siteLastCourierTabCache.get(site.id);
+    if (!c) return;
+    if (c.fromEndpoint) anyCachedEndpoint = true;
+    cachedReady.push(...(c.ready || []));
+    cachedToday.push(...(c.today || []));
+    if (Array.isArray(c.couriers) && c.couriers.length > 0) {
+      cachedCouriersBySite.push({
+        siteId: site.id,
+        siteName: getSiteCourierGroupLabel(site),
+        siteUrl: site.url,
+        couriers: c.couriers,
+      });
+      flatCouriers.push(...c.couriers);
+    }
+  });
+  if (!anyCachedEndpoint && cachedReady.length === 0 && cachedToday.length === 0 && flatCouriers.length === 0) {
+    return null;
+  }
+  return {
+    fromPluginEndpoint: anyCachedEndpoint,
+    readyToDelivery: cachedReady,
+    todayEntry: cachedToday,
+    couriers: flatCouriers,
+    siteCouriers: cachedCouriersBySite,
+  };
+};
 
 // Static hosts (like GitHub Pages) have no /api/plugin-proxy backend — calling POST there always returns 405 Not Allowed
 let proxyUnavailable =
@@ -938,14 +1024,72 @@ const extractOrdersPayload = (payload: any): any[] => {
   return [];
 };
 
-/** Full read of a site: page 1 first, the remaining pages 3 at a time (instead of one after the other). */
-const fetchAllSiteOrders = async (site: PluginSiteConfig): Promise<SiteState> => {
+/**
+ * Fast cold-start read: returns page 1 (newest 500 orders) IMMEDIATELY so the app connects & renders in ~1s.
+ * When `progressive` is true and pages > 1, older pages 2..N backfill quietly in the background.
+ */
+const fetchAllSiteOrders = async (
+  site: PluginSiteConfig,
+  progressive = false
+): Promise<SiteState> => {
   const first = await pluginFetch(`orders?page=1&per=500`, 'GET', undefined, site);
   let rows: any[] = extractOrdersPayload(first).slice();
   const pages = Number(first?.pages ?? first?.data?.pages) || 1;
   const cursor = Number(first?.cursor ?? first?.data?.cursor) || 0;
   const bk = String(first?.bk ?? first?.data?.bk ?? '');
   const token = String(first?.token ?? first?.data?.token ?? '');
+
+  if (progressive && pages > 1) {
+    const partialState = buildState(site, rows, cursor, bk, token, pages);
+    partialState.isBackfilling = true;
+
+    // Backfill older pages quietly in the background without blocking initial connection
+    (async () => {
+      try {
+        for (let p = 2; p <= pages; p += 3) {
+          if (siteStates.get(getSiteCacheKey(site)) !== partialState) return; // replaced by a newer full read
+          const batch: Promise<any>[] = [];
+          for (let q = p; q < p + 3 && q <= pages; q++) {
+            batch.push(pluginFetch(`orders?page=${q}&per=500`, 'GET', undefined, site));
+          }
+          const got = await Promise.allSettled(batch);
+          let added = false;
+          got.forEach((res) => {
+            if (res.status !== 'fulfilled') return;
+            const pageRows = extractOrdersPayload(res.value);
+            pageRows.forEach((raw) => {
+              const k = rawKey(raw);
+              if (!k || partialState.map.has(k)) return;
+              partialState.sig.set(k, JSON.stringify(raw));
+              partialState.map.set(k, normalizePluginOrder(raw, undefined, site));
+              added = true;
+            });
+          });
+          if (added) {
+            partialState.list = sortOrders(Array.from(partialState.map.values()));
+            partialState.dirty = true;
+          }
+        }
+      } finally {
+        if (siteStates.get(getSiteCacheKey(site)) === partialState) {
+          partialState.isBackfilling = false;
+          partialState.dirty = true;
+          const prevStatus = siteSyncStatusMap.get(site.id);
+          if (prevStatus && prevStatus.ok) {
+            siteSyncStatusMap.set(site.id, {
+              ...prevStatus,
+              orderCount: partialState.list.length,
+              checkedAt: Date.now(),
+            });
+            emitSiteSyncStatuses();
+          }
+        }
+      }
+    })();
+
+    return partialState;
+  }
+
   for (let p = 2; p <= pages; p += 3) {
     const batch: Promise<any>[] = [];
     for (let q = p; q < p + 3 && q <= pages; q++) {
@@ -961,7 +1105,7 @@ const fetchAllSiteOrders = async (site: PluginSiteConfig): Promise<SiteState> =>
 
 /**
  * Bring one site up to date.
- * First time (or when forced) it reads everything; after that only the orders that changed since the last look.
+ * First time it loads page 1 immediately (progressive backfill for older pages); after that only delta changes.
  * Returns the site's orders and whether anything really changed.
  */
 const syncSiteOrdersOnce = async (
@@ -976,13 +1120,13 @@ const syncSiteOrdersOnce = async (
     return { orders: st.list, changed: false };
   }
 
-  const full = async () => {
-    const fresh = await fetchAllSiteOrders(site);
+  const full = async (progressive: boolean) => {
+    const fresh = await fetchAllSiteOrders(site, progressive);
     siteStates.set(key, fresh);
     return { orders: fresh.list, changed: true };
   };
 
-  if (force || !st) return full();
+  if (force || !st) return full(!force);
 
   const applyRows = (rows: any[]): boolean => {
     let anyRowChanged = false;
@@ -1053,8 +1197,8 @@ const syncSiteOrdersOnce = async (
     let sinceCursor = Math.max(0, st.cursor - 5);
     for (;;) {
       const d = await pluginFetch(`orders?since=${sinceCursor}`, 'GET', undefined, site);
-      if (!d || !Array.isArray(d.orders) || d.cursor === undefined) return full(); // plugin answered with a full list
-      if (String(d.bk ?? '') !== st.bk) return full(); // backup rows changed: rare, one full read
+      if (!d || !Array.isArray(d.orders) || d.cursor === undefined) return full(false); // plugin answered with a full list
+      if (String(d.bk ?? '') !== st.bk) return full(false); // backup rows changed: rare, one full read
       if (applyRows(d.orders as any[])) changed = true;
       ((d.deleted as any[]) || []).forEach((id) => {
         const k = String(id);
@@ -1085,7 +1229,7 @@ const syncSiteOrdersOnce = async (
   try {
     const p = await pluginFetch('ping', 'GET', undefined, site);
     token = String(p?.token || '');
-    if (p?.cursor) return full(); // the plugin finished building its index: switch to the fast "changes only" mode
+    if (p?.cursor) return full(false); // the plugin finished building its index: switch to the fast "changes only" mode
   } catch {
     /* no ping -> always download */
   }
@@ -1168,6 +1312,7 @@ export const pluginGetOrders = async (
   changed: boolean;
   siteStatuses: SiteSyncStatus[];
   siteErrors: Array<{ siteId: string; name: string; url: string; error: string }>;
+  isBackfilling?: boolean;
 }> => {
   const sites = getActivePluginSites();
   if (sites.length === 0) {
@@ -1315,12 +1460,14 @@ export const pluginGetOrders = async (
     mergedOrders.forEach(remember);
     lastMergedOrders = mergedOrders;
   }
+  const anyBackfilling = sites.some((s) => Boolean(siteStates.get(getSiteCacheKey(s))?.isBackfilling));
   return {
     orders: anyChanged || forceRefresh ? mergedOrders : lastMergedOrders,
     tabName: sites.length > 1 ? `WooCommerce (${sites.length})` : 'WooCommerce',
     changed: anyChanged || forceRefresh,
     siteStatuses,
     siteErrors,
+    isBackfilling: anyBackfilling,
   };
 };
 

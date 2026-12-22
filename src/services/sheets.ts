@@ -644,6 +644,7 @@ export const getSheetOrders = async (
   changed?: boolean;
   siteStatuses?: SiteSyncStatus[];
   siteErrors?: Array<{ siteId: string; name: string; url: string; error: string }>;
+  isBackfilling?: boolean;
 }> => {
   if (isPluginMode()) return pluginGetOrders(forceRefresh);
   // Google Sheet is kept ONLY as a backup connection — never read orders from Google Sheets into the app
