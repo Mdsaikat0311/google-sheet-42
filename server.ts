@@ -1,5 +1,7 @@
+import 'dotenv/config';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
+import { GoogleGenAI } from '@google/genai';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -11,8 +13,8 @@ async function startServer() {
   const app = express();
   const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
-  app.use(express.json());
-  app.use(express.urlencoded({ extended: true })); // some couriers post form data
+  app.use(express.json({ limit: '15mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '15mb' })); // some couriers post form data
 
   const configPath = path.resolve(__dirname, 'src/config/appConfig.json');
 
@@ -787,6 +789,243 @@ async function startServer() {
       return res.status(502).json({
         success: false,
         message: err?.name === 'TimeoutError' ? 'ওয়েবসাইট সাড়া দিতে দেরি করছে (Timeout)' : err?.message || 'ওয়েবসাইটে সংযোগ করা যায়নি',
+      });
+    }
+  });
+
+  // Server-side Gemini AI Auto-Entry order extractor (text / Excel paste / screenshot)
+  const getGeminiClient = () => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) return null;
+    return new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  };
+
+  app.post('/api/extract-order', async (req, res) => {
+    try {
+      const ai = getGeminiClient();
+      if (!ai) {
+        return res.status(500).json({
+          success: false,
+          error: 'GEMINI_API_KEY সেট করা নেই। অনুগ্রহ করে Settings > Secrets প্যানেলে API Key চেক করুন।',
+        });
+      }
+
+      const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      const imageBase64Raw = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64.trim() : '';
+      const imageMimeRaw = typeof req.body?.imageMimeType === 'string' ? req.body.imageMimeType.trim() : 'image/jpeg';
+      const productOptionsRaw = Array.isArray(req.body?.products) ? req.body.products : [];
+
+      if (!rawText && !imageBase64Raw) {
+        return res.status(400).json({
+          success: false,
+          error: 'অনুগ্রহ করে অর্ডারের লেখা পেস্ট করুন অথবা একটি স্ক্রিনশট আপলোড করুন।',
+        });
+      }
+
+      if (rawText.length > 10000) {
+        return res.status(400).json({
+          success: false,
+          error: 'লেখা সর্বোচ্চ ১০,০০০ অক্ষরের মধ্যে রাখুন।',
+        });
+      }
+
+      const safeProducts = productOptionsRaw
+        .slice(0, 120)
+        .map((p: any) => ({
+          id: String(p?.id || '').trim(),
+          name: String(p?.name || '').trim(),
+          subNames: Array.isArray(p?.subNames)
+            ? p.subNames.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 30)
+            : [],
+        }))
+        .filter((p: any) => p.id && p.name && p.id !== 'NO_SELLECT');
+
+      const productCatalogText =
+        safeProducts.length > 0
+          ? safeProducts
+              .map(
+                (p: any) =>
+                  `- ${p.name}${p.subNames.length > 0 ? ` (aliases: ${p.subNames.join(', ')})` : ''}`
+              )
+              .join('\n')
+          : '(none)';
+
+      const systemInstruction = [
+        'You extract e-commerce customer order details from Bengali, English, Banglish, or mixed order messages, Excel/spreadsheet copied rows, or chat/order screenshots.',
+        'STRICT VERBATIM RULE: Preserve customerName, customerAddress, productText, and notes in the EXACT original language, spelling, and script as written in the source (English stays English, Bengali stays Bengali, mixed stays mixed). Do NOT translate, transliterate, paraphrase, or remove details from the address.',
+        'Convert Bengali digits (০-৯) to standard ASCII digits (0-9) ONLY for customerPhone, price, and quantity.',
+        'For Bangladesh phone numbers, return a clean 11-digit number starting with 01 if present (e.g. +8801712345678 -> 01712345678).',
+        'If multiple phone numbers appear, put the primary phone in customerPhone and keep extra phone numbers in notes.',
+        'If the input mentions a product or variant that matches one of the allowed products (or its aliases), set matchedProductName to that EXACT allowed product name; otherwise leave matchedProductName as empty string "".',
+        'Never invent missing fields: return "" for unknown strings, 0 for unknown price, and 1 for unknown quantity.',
+      ].join('\n');
+
+      const promptText = [
+        rawText
+          ? `Extract the order fields verbatim from this message / Excel text:\n---\n${rawText}\n---`
+          : 'Extract the order fields verbatim from the attached screenshot.',
+        '',
+        'Allowed products list (match against name or aliases):',
+        productCatalogText,
+      ].join('\n');
+
+      const allowedMimes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+      let interactionInput: any = promptText;
+
+      if (imageBase64Raw) {
+        const cleanBase64 = imageBase64Raw.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+        if (!cleanBase64 || cleanBase64.length > 14 * 1024 * 1024) {
+          return res.status(400).json({
+            success: false,
+            error: 'স্ক্রিনশটটি সঠিক নয় বা ফাইল সাইজ অনেক বড়।',
+          });
+        }
+        const safeMime = allowedMimes.has(imageMimeRaw.toLowerCase())
+          ? imageMimeRaw.toLowerCase()
+          : 'image/jpeg';
+        interactionInput = [
+          {
+            type: 'image',
+            mime_type: safeMime,
+            data: cleanBase64,
+          },
+          {
+            type: 'text',
+            text: promptText,
+          },
+        ];
+      }
+
+      const extractionSchema = {
+        type: 'object',
+        properties: {
+          customerName: {
+            type: 'string',
+            description: 'Customer full name verbatim in original English/Bengali/mixed text. Empty string if missing.',
+          },
+          customerPhone: {
+            type: 'string',
+            description: 'Customer phone number using ASCII digits (01XXXXXXXXX). Empty string if missing.',
+          },
+          customerAddress: {
+            type: 'string',
+            description: 'Complete delivery address/details copied verbatim in original language/script without translating. Empty string if missing.',
+          },
+          price: {
+            type: 'number',
+            description: 'Total order/COD price as a number (0 if missing).',
+          },
+          quantity: {
+            type: 'integer',
+            description: 'Order quantity as a positive integer (1 if missing).',
+          },
+          productText: {
+            type: 'string',
+            description: 'Product/item text exactly as written in the input (empty string if missing).',
+          },
+          matchedProductName: {
+            type: 'string',
+            description: 'Exact name from the allowed products list if matched, otherwise empty string.',
+          },
+          notes: {
+            type: 'string',
+            description: 'Optional delivery note, alternative phone, or extra instructions verbatim (empty string if none).',
+          },
+        },
+        required: [
+          'customerName',
+          'customerPhone',
+          'customerAddress',
+          'price',
+          'quantity',
+          'productText',
+          'matchedProductName',
+          'notes',
+        ],
+      };
+
+      const callGemini = () =>
+        ai.interactions.create({
+          model: 'gemini-helium',
+          input: interactionInput,
+          system_instruction: systemInstruction,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: extractionSchema,
+          },
+        });
+
+      let interaction;
+      try {
+        interaction = await callGemini();
+      } catch (firstErr: any) {
+        const status = Number(firstErr?.status || firstErr?.code || 0);
+        if (status >= 500 || status === 503) {
+          await new Promise((r) => setTimeout(r, 800));
+          interaction = await callGemini();
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const rawOutput = interaction.output_text?.trim() || '{}';
+      const parsed = JSON.parse(rawOutput);
+
+      const toAsciiDigits = (v: string) =>
+        v.replace(/[০-৯]/g, (d) => String('০১২৩৪৫৬৭৮৯'.indexOf(d)));
+
+      const cleanPhoneRaw = toAsciiDigits(String(parsed.customerPhone || '')).trim();
+      const digitsOnly = cleanPhoneRaw.replace(/\D/g, '');
+      let normalizedPhone = cleanPhoneRaw;
+      if (digitsOnly.startsWith('880') && digitsOnly.length >= 13) {
+        normalizedPhone = `0${digitsOnly.slice(3, 13)}`;
+      } else if (digitsOnly.length === 10 && digitsOnly.startsWith('1')) {
+        normalizedPhone = `0${digitsOnly}`;
+      } else if (digitsOnly.length >= 10 && digitsOnly.length <= 13) {
+        normalizedPhone = digitsOnly.slice(-11);
+      }
+
+      const priceNum = Number(toAsciiDigits(String(parsed.price ?? 0)).replace(/[^0-9.]/g, ''));
+      const qtyNum = Math.floor(Number(toAsciiDigits(String(parsed.quantity ?? 1)).replace(/[^0-9]/g, '')));
+
+      return res.json({
+        success: true,
+        data: {
+          customerName: String(parsed.customerName || '').trim(),
+          customerPhone: normalizedPhone,
+          customerAddress: String(parsed.customerAddress || '').trim(),
+          price: Number.isFinite(priceNum) && priceNum > 0 ? priceNum : 0,
+          quantity: Number.isFinite(qtyNum) && qtyNum >= 1 ? qtyNum : 1,
+          productText: String(parsed.productText || '').trim(),
+          matchedProductName: String(parsed.matchedProductName || '').trim(),
+          notes: String(parsed.notes || '').trim(),
+        },
+      });
+    } catch (err: any) {
+      console.error('Auto-entry extraction error:', err);
+      const msg = String(err?.message || err || '');
+      const status = Number(err?.status || 0);
+      if (status === 403 || /PERMISSION_DENIED|API_KEY_INVALID/i.test(msg)) {
+        return res.status(403).json({
+          success: false,
+          error: 'API Key সঠিক নয় অথবা অনুমতি নেই। Settings > Secrets প্যানেলে API Key যাচাই করুন।',
+        });
+      }
+      if (status === 429 || /RESOURCE_EXHAUSTED|quota/i.test(msg)) {
+        return res.status(429).json({
+          success: false,
+          error: 'ফ্রি কোটা শেষ হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন অথবা Settings > Secrets-এ বিলিং চালু API Key দিন।',
+        });
+      }
+      return res.status(500).json({
+        success: false,
+        error: msg ? `এক্সট্রাক্ট করা যায়নি: ${msg}` : 'তথ্য এক্সট্রাক্ট করা যায়নি। আবার চেষ্টা করুন।',
       });
     }
   });

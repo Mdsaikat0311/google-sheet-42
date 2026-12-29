@@ -12,6 +12,8 @@ export type OrderStatus =
   | 'Partial Delivered'
   | 'partial_delivered'
   | 'Partial'
+  | 'Confirm'
+  | 'Incomplete'
   | 'Select Action'
   | (string & {});
 

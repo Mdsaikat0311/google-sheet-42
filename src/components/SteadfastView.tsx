@@ -563,7 +563,7 @@ export const SteadfastView: React.FC<SteadfastViewProps> = ({
     return map;
   }, [orders]);
 
-  const mergeWithLiveOrder = (tabOrder: Order): Order => {
+  const mergeWithLiveOrder = (tabOrder: Order, isReadyTab = false): Order => {
     const live =
       liveOrdersByKey.get(`${tabOrder.pluginSiteId || 'main'}::${tabOrder.id}`) ||
       (tabOrder.rowIndex
@@ -581,13 +581,24 @@ export const SteadfastView: React.FC<SteadfastViewProps> = ({
       variant: live.variant || tabOrder.variant,
       source: live.source || tabOrder.source,
       status: live.status || tabOrder.status,
-      trackingCode: live.trackingCode || tabOrder.trackingCode,
-      courierStatus: live.courierStatus || tabOrder.courierStatus,
-      steadfastStatus: live.steadfastStatus || tabOrder.steadfastStatus,
-      courierName: live.courierName || tabOrder.courierName,
-      deliveryAmount: live.deliveryAmount ?? tabOrder.deliveryAmount,
-      deliveryCharge: live.deliveryCharge ?? tabOrder.deliveryCharge,
-      deliveryStatus: live.deliveryStatus || tabOrder.deliveryStatus,
+      trackingCode: isReadyTab ? tabOrder.trackingCode : tabOrder.trackingCode || live.trackingCode,
+      courierStatus: isReadyTab ? tabOrder.courierStatus : tabOrder.courierStatus || live.courierStatus,
+      steadfastStatus: isReadyTab
+        ? tabOrder.steadfastStatus || 'No Sellect'
+        : tabOrder.steadfastStatus || live.steadfastStatus,
+      courierName: isReadyTab ? tabOrder.courierName : tabOrder.courierName || live.courierName,
+      deliveryAmount: isReadyTab
+        ? tabOrder.deliveryAmount
+        : tabOrder.deliveryAmount !== undefined
+        ? tabOrder.deliveryAmount
+        : live.deliveryAmount,
+      deliveryCharge: isReadyTab
+        ? tabOrder.deliveryCharge
+        : tabOrder.deliveryCharge !== undefined
+        ? tabOrder.deliveryCharge
+        : live.deliveryCharge,
+      deliveryStatus: isReadyTab ? tabOrder.deliveryStatus : tabOrder.deliveryStatus || live.deliveryStatus,
+      courierTab: isReadyTab ? 'ready_to_delivery' : 'today_entry',
     };
   };
 
@@ -608,28 +619,11 @@ export const SteadfastView: React.FC<SteadfastViewProps> = ({
     return todaySentOrderIds.has(getSteadfastOrderKey(o)) || todaySentOrderIds.has(o.id);
   };
 
-  // 1. Ready to Delivery list (merged with live order edits)
-  const unenteredOrders = useMemo(() => {
-    if (pluginActive && pluginCourierTab?.fromPluginEndpoint) {
-      return pluginCourierTab.readyToDelivery.map(mergeWithLiveOrder).filter((o) => !o.trackingCode).map((order) => {
-        return {
-          order,
-          eligibility: {
-            ...checkSteadfastEligibility(order, true),
-            isEligible: true,
-            isTodayEntry: false,
-          },
-        };
-      });
-    }
-    return evaluatedOrders.filter((item) => item.eligibility.isEligible);
-  }, [evaluatedOrders, pluginActive, pluginCourierTab, liveOrdersByKey]);
-
   // 2. Today Entry list (merged with live order edits)
   const todayEntryOrders = useMemo(() => {
     if (pluginActive && pluginCourierTab?.fromPluginEndpoint) {
       return pluginCourierTab.todayEntry.map((rawOrder) => {
-        const order = mergeWithLiveOrder(rawOrder);
+        const order = mergeWithLiveOrder(rawOrder, false);
         return {
           order,
           eligibility: {
@@ -643,6 +637,43 @@ export const SteadfastView: React.FC<SteadfastViewProps> = ({
     }
     return evaluatedOrders.filter((item) => item.eligibility.isTodayEntry);
   }, [evaluatedOrders, pluginActive, pluginCourierTab, liveOrdersByKey]);
+
+  // 1. Ready to Delivery list (never drop orders whose courier entry was deleted/cleared)
+  const unenteredOrders = useMemo(() => {
+    if (pluginActive && pluginCourierTab?.fromPluginEndpoint) {
+      const todayKeys = new Set(todayEntryOrders.map(({ order }) => getSteadfastOrderKey(order)));
+      const seenKeys = new Set<string>();
+      const list: typeof evaluatedOrders = [];
+
+      pluginCourierTab.readyToDelivery.forEach((rawOrder) => {
+        const order = mergeWithLiveOrder(rawOrder, true);
+        const key = getSteadfastOrderKey(order);
+        if (todayKeys.has(key) || seenKeys.has(key)) return;
+        seenKeys.add(key);
+        list.push({
+          order,
+          eligibility: {
+            ...checkSteadfastEligibility(order, true),
+            isEligible: true,
+            isTodayEntry: false,
+          },
+        });
+      });
+
+      // Fallback rescue: any Completed order with no active tracking code that is not in Today Entry
+      evaluatedOrders.forEach((item) => {
+        const key = getSteadfastOrderKey(item.order);
+        if (todayKeys.has(key) || seenKeys.has(key)) return;
+        if (item.eligibility.isEligible && !hasPluginTrackingCode(item.order.trackingCode)) {
+          seenKeys.add(key);
+          list.push(item);
+        }
+      });
+
+      return list;
+    }
+    return evaluatedOrders.filter((item) => item.eligibility.isEligible);
+  }, [evaluatedOrders, pluginActive, pluginCourierTab, todayEntryOrders, liveOrdersByKey]);
 
   // 3. Excluded orders
   const excludedOrders = useMemo(() => {

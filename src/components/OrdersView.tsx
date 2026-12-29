@@ -143,6 +143,49 @@ export interface OrdersViewProps {
 
 type DropdownType = 'variant' | 'source' | 'status';
 
+type OrderFilterKey =
+  | 'All'
+  | 'Processing'
+  | 'Confirm'
+  | 'On hold'
+  | 'Pending'
+  | 'Completed'
+  | 'In Review'
+  | 'Partial'
+  | 'Incomplete'
+  | 'Cancelled';
+
+const STATUS_FILTER_TABS: readonly OrderFilterKey[] = [
+  'All',
+  'Processing',
+  'Confirm',
+  'On hold',
+  'Pending',
+  'Completed',
+  'In Review',
+  'Partial',
+  'Incomplete',
+  'Cancelled',
+];
+
+const getOrderStatusFilterBucket = (status?: string): Exclude<OrderFilterKey, 'All'> => {
+  const s = (status || '').toLowerCase();
+  const compact = s.replace(/[\s_-]+/g, '');
+  if (s.includes('incomp') || s.includes('ইনকমপ্লিট')) return 'Incomplete';
+  if (s.includes('part') || s.includes('আংশিক')) return 'Partial';
+  if (s.includes('confirm') || s.includes('কনফার্ম')) return 'Confirm';
+  if (s.includes('comp') || s.includes('deliv') || s.includes('কমপ্লিট') || s.includes('ডেলিভার্ড')) {
+    return 'Completed';
+  }
+  if (s.includes('proc') || s.includes('প্রসেসিং') || compact.includes('autosave')) return 'Processing';
+  if (s.includes('hold') || s.includes('হোল্ড')) return 'On hold';
+  if (s.includes('cancel') || s.includes('বাতিল') || s.includes('ক্যান্সেল') || s.includes('ক্যানসেল')) {
+    return 'Cancelled';
+  }
+  if (s.includes('review') || s.includes('রিভিউ')) return 'In Review';
+  return 'Pending';
+};
+
 export const OrdersView: React.FC<OrdersViewProps> = ({
   orders,
   products,
@@ -173,7 +216,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   }, [productGroups]);
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearchOpen, setIsSearchOpen] = useState(false);
-  const [activeFilter, setActiveFilter] = useState<'All' | 'Processing' | 'Completed' | 'On hold' | 'Cancelled' | 'Pending'>('All');
+  const [activeFilter, setActiveFilter] = useState<OrderFilterKey>('All');
   const [selectedProductFilter, setSelectedProductFilter] = useState<string>('ALL');
   const [selectedSiteFilter, setSelectedSiteFilter] = useState<string>('ALL');
   const [activeSites, setActiveSites] = useState<PluginSiteConfig[]>(() => getActivePluginSites());
@@ -727,21 +770,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         ? siteScopedOrders
         : siteScopedOrders.filter((o) => matchesProductFilter(o, selectedProductFilter, activeGroups));
 
-    const counts: Record<string, number> = {
+    const counts: Record<OrderFilterKey, number> = {
       All: scopedOrders.length,
       Processing: 0,
-      Completed: 0,
+      Confirm: 0,
       'On hold': 0,
-      Cancelled: 0,
       Pending: 0,
+      Completed: 0,
+      'In Review': 0,
+      Partial: 0,
+      Incomplete: 0,
+      Cancelled: 0,
     };
     scopedOrders.forEach((o) => {
-      const s = (o.status || '').toLowerCase();
-      if (s.includes('proc') || s.includes('প্রসেসিং')) counts.Processing++;
-      else if (s.includes('comp') || s.includes('deliv') || s.includes('ডেলিভার্ড')) counts.Completed++;
-      else if (s.includes('hold') || s.includes('হোল্ড')) counts['On hold']++;
-      else if (s.includes('cancel') || s.includes('বাতিল') || s.includes('ক্যান্সেল')) counts.Cancelled++;
-      else if (s.includes('pend') || s.includes('পেন্ডিং')) counts.Pending++;
+      counts[getOrderStatusFilterBucket(o.status)]++;
     });
     return counts;
   }, [siteScopedOrders, selectedProductFilter, activeGroups]);
@@ -772,21 +814,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       }
 
       // 3. Status Filter
-      const s = (order.status || '').toLowerCase();
-      if (activeFilter === 'Processing') {
-        return s.includes('proc');
-      }
-      if (activeFilter === 'Completed') {
-        return s.includes('comp') || s.includes('deliv');
-      }
-      if (activeFilter === 'On hold') {
-        return s.includes('hold');
-      }
-      if (activeFilter === 'Cancelled') {
-        return s.includes('cancel');
-      }
-      if (activeFilter === 'Pending') {
-        return s.includes('pend');
+      if (activeFilter !== 'All') {
+        return getOrderStatusFilterBucket(order.status) === activeFilter;
       }
       return true;
     });
@@ -838,15 +867,17 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     return sheetSources && sheetSources.length > 0 ? sheetSources : getStoredSheetSources();
   }, [sheetSources]);
 
-  // Column J (Status) options - verified from Google Sheet
+  // Column J (Status) options - include Confirm and all supported statuses
   const availableStatuses: OrderStatus[] = [
     'Procecing',
+    'Confirm',
     'Hold',
     'Complete',
     'Cancel',
     'Pending',
     'In Review',
     'Partial',
+    'Incomplete',
   ];
 
   const handleCopyTracking = (e: React.MouseEvent, code: string) => {
@@ -1075,7 +1106,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
         {/* Top Status Tabs with Counter Badges - Swipeable on mobile */}
         <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none -mx-1 px-1">
-          {(['All', 'Processing', 'On hold', 'Pending', 'Completed', 'Cancelled'] as const).map((filter) => {
+          {STATUS_FILTER_TABS.map((filter) => {
             const isActive = activeFilter === filter;
             const count = filterCounts[filter] || 0;
             const showCount = filter !== 'All' && filter !== 'Completed';

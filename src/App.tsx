@@ -287,6 +287,74 @@ export default function App() {
   const [pluginCourierTab, setPluginCourierTab] = useState<CourierTabResult | null>(() =>
     getCachedPluginCourierTab()
   );
+  const pluginCourierTabRef = useRef<CourierTabResult | null>(pluginCourierTab);
+  useEffect(() => {
+    pluginCourierTabRef.current = pluginCourierTab;
+  }, [pluginCourierTab]);
+  const RETURNED_TO_READY_STORAGE_KEY = 'courier_returned_to_ready_keys_v1';
+  const returnedFromCourierKeysRef = useRef<Set<string>>((() => {
+    try {
+      const raw = localStorage.getItem('courier_returned_to_ready_keys_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed.map((x) => String(x)));
+      }
+    } catch {}
+    return new Set<string>();
+  })());
+  const persistReturnedToReadyKeys = () => {
+    try {
+      const arr = Array.from(returnedFromCourierKeysRef.current).slice(-300);
+      localStorage.setItem(RETURNED_TO_READY_STORAGE_KEY, JSON.stringify(arr));
+    } catch {}
+  };
+  const markReturnedToReady = (o: Order) => {
+    const key = getOrderCompositeKey(o);
+    if (!returnedFromCourierKeysRef.current.has(key)) {
+      returnedFromCourierKeysRef.current.add(key);
+      persistReturnedToReadyKeys();
+    }
+  };
+  const unmarkReturnedToReady = (o: Order) => {
+    const key = getOrderCompositeKey(o);
+    if (returnedFromCourierKeysRef.current.delete(key)) {
+      persistReturnedToReadyKeys();
+    }
+  };
+  const isCompletedOrderStatus = (o: Order): boolean => {
+    const woo = String((o as any)?.wooStatus || (o as any)?.woo_status || '').trim().toLowerCase();
+    if (woo === 'completed' || woo === 'complete' || woo === 'wc-completed') return true;
+    const s = String(o.status || '').trim().toLowerCase();
+    if (!s || s.includes('incomp') || s.includes('cancel') || s.includes('বাতিল') || s.includes('hold') || s.includes('হোল্ড') || s.includes('pend') || s.includes('পেন্ডিং') || s.includes('proc') || s.includes('প্রসেসিং')) {
+      return false;
+    }
+    return s.includes('complete') || s.includes('কমপ্লিট') || s === 'comp';
+  };
+  const hasActivePostEntryCourierStatus = (o: Order): boolean => {
+    const tracking = String(o.trackingCode || '').trim();
+    const hasTracking = tracking.length >= 4 && !/^(no\s*sel|none|n\/a|-+|null|undefined|0)$/i.test(tracking);
+    if (!hasTracking) return false;
+    const cs = `${o.courierStatus || ''} ${o.deliveryStatus || ''}`.toLowerCase();
+    // Moving from in_review/sent to pending/delivered/partial/cancelled is a normal courier progression, NOT a deletion.
+    return /(pending|deliver|partial|cancel)/i.test(cs);
+  };
+  const stripCourierFieldsForReady = (o: Order): Order => ({
+    ...o,
+    trackingCode: undefined,
+    courierStatus: undefined,
+    steadfastStatus: 'No Sellect',
+    courierTab: 'ready_to_delivery',
+    courierName: undefined,
+    courierLabel: undefined,
+    steadfastSentAt: undefined,
+    deliveryStatus: undefined,
+    deliveryAmount: undefined,
+    deliveryCharge: undefined,
+    codSent: undefined,
+    amountsKnown: false,
+    trackingMsg: undefined,
+    sfUpdated: undefined,
+  });
   const [siteSyncStatuses, setSiteSyncStatuses] = useState<Record<string, SiteSyncStatus>>(() =>
     getLastSiteSyncStatuses()
   );
@@ -1478,7 +1546,8 @@ export default function App() {
 
   const reconcileCourierTabWithOrders = (
     tab: CourierTabResult | null,
-    latestOrders: Order[]
+    latestOrders: Order[],
+    prevTab?: CourierTabResult | null
   ): CourierTabResult | null => {
     if (!tab) return tab;
     const byKey = new Map<string, Order>();
@@ -1487,37 +1556,115 @@ export default function App() {
       byKey.set(getOrderCompositeKey(o), o);
       if (o.rowIndex) byRow.set(`${o.pluginSiteId || 'main'}::${o.rowIndex}`, o);
     });
-    const mergeItem = (item: Order): Order => {
+    const mergeItem = (item: Order, isReadyTab: boolean): Order => {
       const live =
         byKey.get(getOrderCompositeKey(item)) ||
         (item.rowIndex ? byRow.get(`${item.pluginSiteId || 'main'}::${item.rowIndex}`) : undefined);
-      if (!live) return item;
-      return {
-        ...item,
-        customerName: live.customerName || item.customerName,
-        customerPhone: live.customerPhone || item.customerPhone,
-        customerAddress: live.customerAddress || item.customerAddress,
-        amount: live.amount,
-        total: live.total,
-        quantity: live.quantity,
-        product: live.product || item.product,
-        variant: live.variant || item.variant,
-        manualProductGroupId: live.manualProductGroupId ?? item.manualProductGroupId,
-        manualProductName: live.manualProductName ?? item.manualProductName,
-        source: live.source || item.source,
-        status: live.status || item.status,
-        trackingCode: live.trackingCode || item.trackingCode,
-        courierStatus: live.courierStatus || item.courierStatus,
-        steadfastStatus: live.steadfastStatus || item.steadfastStatus,
-        deliveryAmount: live.deliveryAmount ?? item.deliveryAmount,
-        deliveryCharge: live.deliveryCharge ?? item.deliveryCharge,
-        deliveryStatus: live.deliveryStatus || item.deliveryStatus,
-      };
+      const base = live
+        ? {
+            ...item,
+            customerName: live.customerName || item.customerName,
+            customerPhone: live.customerPhone || item.customerPhone,
+            customerAddress: live.customerAddress || item.customerAddress,
+            amount: live.amount,
+            total: live.total,
+            quantity: live.quantity,
+            product: live.product || item.product,
+            variant: live.variant || item.variant,
+            manualProductGroupId: live.manualProductGroupId ?? item.manualProductGroupId,
+            manualProductName: live.manualProductName ?? item.manualProductName,
+            source: live.source || item.source,
+            status: live.status || item.status,
+            trackingCode: isReadyTab
+              ? item.trackingCode
+              : item.trackingCode || live.trackingCode,
+            courierStatus: isReadyTab
+              ? item.courierStatus
+              : item.courierStatus || live.courierStatus,
+            steadfastStatus: isReadyTab
+              ? item.steadfastStatus || 'No Sellect'
+              : item.steadfastStatus || live.steadfastStatus,
+            deliveryAmount: isReadyTab
+              ? item.deliveryAmount
+              : item.deliveryAmount !== undefined
+              ? item.deliveryAmount
+              : live.deliveryAmount,
+            deliveryCharge: isReadyTab
+              ? item.deliveryCharge
+              : item.deliveryCharge !== undefined
+              ? item.deliveryCharge
+              : live.deliveryCharge,
+            deliveryStatus: isReadyTab
+              ? item.deliveryStatus
+              : item.deliveryStatus || live.deliveryStatus,
+            courierTab: isReadyTab ? 'ready_to_delivery' : 'today_entry',
+          }
+        : item;
+      return isReadyTab && !base.trackingCode ? stripCourierFieldsForReady(base) : base;
     };
+
+    const nextToday = tab.todayEntry.map((item) => {
+      unmarkReturnedToReady(item);
+      return mergeItem(item, false);
+    });
+    const nextReady = tab.readyToDelivery.map((item) => mergeItem(item, true));
+
+    const todayKeySet = new Set(nextToday.map((o) => getOrderCompositeKey(o)));
+    const readyKeySet = new Set(nextReady.map((o) => getOrderCompositeKey(o)));
+
+    // Rescue Completed orders that were deleted/removed from Today Entry back into Ready to Delivery
+    const rescueCandidates = new Map<string, Order>();
+    (prevTab?.todayEntry || []).forEach((prevItem) => {
+      const k = getOrderCompositeKey(prevItem);
+      if (!todayKeySet.has(k) && !readyKeySet.has(k)) {
+        rescueCandidates.set(k, prevItem);
+      }
+    });
+    returnedFromCourierKeysRef.current.forEach((k) => {
+      if (todayKeySet.has(k) || readyKeySet.has(k)) {
+        if (todayKeySet.has(k)) {
+          returnedFromCourierKeysRef.current.delete(k);
+        }
+        return;
+      }
+      const live = byKey.get(k);
+      if (live && !rescueCandidates.has(k)) {
+        rescueCandidates.set(k, live);
+      }
+    });
+
+    let returnedKeysChanged = false;
+    rescueCandidates.forEach((candidate, k) => {
+      const live =
+        byKey.get(k) ||
+        (candidate.rowIndex ? byRow.get(`${candidate.pluginSiteId || 'main'}::${candidate.rowIndex}`) : undefined);
+      const effective = live || candidate;
+      if (
+        !effective ||
+        isRecentlyDeletedOrder(effective) ||
+        !isCompletedOrderStatus(effective) ||
+        hasActivePostEntryCourierStatus(effective)
+      ) {
+        if (returnedFromCourierKeysRef.current.delete(k)) {
+          returnedKeysChanged = true;
+        }
+        return;
+      }
+      if (!returnedFromCourierKeysRef.current.has(k)) {
+        returnedFromCourierKeysRef.current.add(k);
+        returnedKeysChanged = true;
+      }
+      nextReady.unshift(stripCourierFieldsForReady(effective));
+      readyKeySet.add(k);
+    });
+    if (returnedKeysChanged) {
+      persistReturnedToReadyKeys();
+    }
+
     return {
       ...tab,
-      readyToDelivery: tab.readyToDelivery.map(mergeItem),
-      todayEntry: tab.todayEntry.map(mergeItem),
+      readyToDelivery: nextReady,
+      todayEntry: nextToday,
     };
   };
 
@@ -1553,6 +1700,7 @@ export default function App() {
         tab.includes('ready') || /no\s*sel/i.test(String(updated.steadfastStatus || ''));
 
       if (sentToSteadfast) {
+        unmarkReturnedToReady(updated);
         const existedInReady = nextReady.find((o) => isSameOrder(o, updated));
         nextReady = nextReady.filter((o) => !isSameOrder(o, updated));
         if (!nextToday.some((o) => isSameOrder(o, updated))) {
@@ -1562,11 +1710,12 @@ export default function App() {
           ];
         }
       } else if (returnedToReady) {
+        markReturnedToReady(updated);
         const existedInToday = nextToday.find((o) => isSameOrder(o, updated));
         nextToday = nextToday.filter((o) => !isSameOrder(o, updated));
         if (!nextReady.some((o) => isSameOrder(o, updated))) {
           nextReady = [
-            { ...mergeOrderWithOverride(existedInToday, updated), courierTab: 'ready_to_delivery' },
+            stripCourierFieldsForReady(mergeOrderWithOverride(existedInToday, updated)),
             ...nextReady,
           ];
         }
@@ -1591,7 +1740,7 @@ export default function App() {
       };
       setPluginCourierTab((prev) => {
         if (!filteredRes.fromPluginEndpoint && prev?.fromPluginEndpoint) return prev;
-        return filteredRes;
+        return reconcileCourierTabWithOrders(filteredRes, ordersRef.current, prev);
       });
     } catch {}
   };
@@ -1660,17 +1809,23 @@ export default function App() {
             const sig = sigOf(filteredCr.readyToDelivery) + '|' + sigOf(filteredCr.todayEntry) + '|' + cSig;
             if (sig !== courierSigRef.current) {
               courierSigRef.current = sig;
-              setPluginCourierTab((prev) => {
-                if (!filteredCr.fromPluginEndpoint && prev?.fromPluginEndpoint) return prev;
-                return reconcileCourierTabWithOrders(filteredCr, ordersRef.current);
-              });
+              const prevTabSnapshot = pluginCourierTabRef.current;
+              const activeCr: CourierTabResult =
+                !filteredCr.fromPluginEndpoint && prevTabSnapshot?.fromPluginEndpoint
+                  ? prevTabSnapshot
+                  : reconcileCourierTabWithOrders(filteredCr, ordersRef.current, prevTabSnapshot) || filteredCr;
+              if (filteredCr.fromPluginEndpoint || !prevTabSnapshot?.fromPluginEndpoint) {
+                pluginCourierTabRef.current = activeCr;
+                setPluginCourierTab(activeCr);
+              }
               // Push any changed courier tracking/amounts/statuses directly into order cards in real time
               const metaMap = new Map<string, Order>();
-              filteredCr.readyToDelivery.forEach((co) => {
-                metaMap.set(getOrderCompositeKey(co), { ...co, courierTab: 'ready_to_delivery' });
-                if (co.rowIndex) metaMap.set(`${co.pluginSiteId || 'main'}::row::${co.rowIndex}`, { ...co, courierTab: 'ready_to_delivery' });
+              activeCr.readyToDelivery.forEach((co) => {
+                const readyObj = !co.trackingCode ? stripCourierFieldsForReady(co) : { ...co, courierTab: 'ready_to_delivery' };
+                metaMap.set(getOrderCompositeKey(co), readyObj);
+                if (co.rowIndex) metaMap.set(`${co.pluginSiteId || 'main'}::row::${co.rowIndex}`, readyObj);
               });
-              filteredCr.todayEntry.forEach((co) => {
+              activeCr.todayEntry.forEach((co) => {
                 metaMap.set(getOrderCompositeKey(co), { ...co, courierTab: 'today_entry' });
                 if (co.rowIndex) metaMap.set(`${co.pluginSiteId || 'main'}::row::${co.rowIndex}`, { ...co, courierTab: 'today_entry' });
               });
@@ -1682,13 +1837,23 @@ export default function App() {
                       metaMap.get(getOrderCompositeKey(po)) ||
                       (po.rowIndex ? metaMap.get(`${po.pluginSiteId || 'main'}::row::${po.rowIndex}`) : undefined);
                     if (!ci) return po;
-                    const nextTracking = ci.trackingCode ?? po.trackingCode;
-                    const nextCourierStatus = ci.courierStatus ?? po.courierStatus;
-                    const nextDeliveryStatus = ci.deliveryStatus ?? po.deliveryStatus;
-                    const nextDeliveryAmount = ci.deliveryAmount !== undefined ? ci.deliveryAmount : po.deliveryAmount;
-                    const nextDeliveryCharge = ci.deliveryCharge !== undefined ? ci.deliveryCharge : po.deliveryCharge;
+                    const isReturnedReady = ci.courierTab === 'ready_to_delivery' && !ci.trackingCode;
+                    const nextTracking = isReturnedReady ? undefined : ci.trackingCode ?? po.trackingCode;
+                    const nextCourierStatus = isReturnedReady ? undefined : ci.courierStatus ?? po.courierStatus;
+                    const nextDeliveryStatus = isReturnedReady ? undefined : ci.deliveryStatus ?? po.deliveryStatus;
+                    const nextDeliveryAmount = isReturnedReady
+                      ? undefined
+                      : ci.deliveryAmount !== undefined
+                      ? ci.deliveryAmount
+                      : po.deliveryAmount;
+                    const nextDeliveryCharge = isReturnedReady
+                      ? undefined
+                      : ci.deliveryCharge !== undefined
+                      ? ci.deliveryCharge
+                      : po.deliveryCharge;
                     const nextCourierTab = ci.courierTab || po.courierTab;
-                    const nextCourierName = ci.courierName ?? po.courierName;
+                    const nextCourierName = isReturnedReady ? undefined : ci.courierName ?? po.courierName;
+                    const nextSteadfastStatus = isReturnedReady ? 'No Sellect' : po.steadfastStatus;
                     if (
                       nextTracking === po.trackingCode &&
                       nextCourierStatus === po.courierStatus &&
@@ -1696,7 +1861,8 @@ export default function App() {
                       nextDeliveryAmount === po.deliveryAmount &&
                       nextDeliveryCharge === po.deliveryCharge &&
                       nextCourierTab === po.courierTab &&
-                      nextCourierName === po.courierName
+                      nextCourierName === po.courierName &&
+                      nextSteadfastStatus === po.steadfastStatus
                     ) {
                       return po;
                     }
@@ -1710,6 +1876,7 @@ export default function App() {
                       deliveryCharge: nextDeliveryCharge,
                       courierTab: nextCourierTab,
                       courierName: nextCourierName,
+                      steadfastStatus: nextSteadfastStatus,
                     };
                   });
                   return anyOrderUpdated ? nextOrders : prevOrders;
@@ -1745,7 +1912,7 @@ export default function App() {
           };
           setPluginCourierTab((prev) => {
             if (!filteredLate.fromPluginEndpoint && prev?.fromPluginEndpoint) return prev;
-            return reconcileCourierTabWithOrders(filteredLate, ordersRef.current);
+            return reconcileCourierTabWithOrders(filteredLate, ordersRef.current, prev);
           });
         });
       }
@@ -1820,17 +1987,27 @@ export default function App() {
 
             if (courierInfo) {
               merged.courierTab = courierInfo.courierTab || merged.courierTab;
-              if (!merged.trackingCode && courierInfo.trackingCode) merged.trackingCode = courierInfo.trackingCode;
-              if (!merged.courierStatus && courierInfo.courierStatus) merged.courierStatus = courierInfo.courierStatus;
-              if (merged.deliveryAmount === undefined && courierInfo.deliveryAmount !== undefined) {
-                merged.deliveryAmount = courierInfo.deliveryAmount;
+              if (courierInfo.courierTab === 'ready_to_delivery' && !courierInfo.trackingCode) {
+                merged = stripCourierFieldsForReady(merged);
+              } else {
+                if (!merged.trackingCode && courierInfo.trackingCode) merged.trackingCode = courierInfo.trackingCode;
+                if (!merged.courierStatus && courierInfo.courierStatus) merged.courierStatus = courierInfo.courierStatus;
+                if (merged.deliveryAmount === undefined && courierInfo.deliveryAmount !== undefined) {
+                  merged.deliveryAmount = courierInfo.deliveryAmount;
+                }
+                if (merged.deliveryCharge === undefined && courierInfo.deliveryCharge !== undefined) {
+                  merged.deliveryCharge = courierInfo.deliveryCharge;
+                }
+                if (courierInfo.steadfastStatus && merged.steadfastStatus === 'No Sellect') {
+                  merged.steadfastStatus = courierInfo.steadfastStatus;
+                }
               }
-              if (merged.deliveryCharge === undefined && courierInfo.deliveryCharge !== undefined) {
-                merged.deliveryCharge = courierInfo.deliveryCharge;
-              }
-              if (courierInfo.steadfastStatus && merged.steadfastStatus === 'No Sellect') {
-                merged.steadfastStatus = courierInfo.steadfastStatus;
-              }
+            } else if (
+              returnedFromCourierKeysRef.current.has(key) &&
+              isCompletedOrderStatus(merged) &&
+              !hasActivePostEntryCourierStatus(merged)
+            ) {
+              merged = stripCourierFieldsForReady(merged);
             }
 
             else if (!courierResult && localOrder?.courierTab && !merged.courierTab) {
@@ -1900,10 +2077,11 @@ export default function App() {
         });
 
         if (filteredCourierResult) {
-          setPluginCourierTab(
+          setPluginCourierTab((prev) =>
             reconcileCourierTabWithOrders(
               filteredCourierResult,
-              finalMergedOrders.length ? finalMergedOrders : visibleRemoteOrders
+              finalMergedOrders.length ? finalMergedOrders : visibleRemoteOrders,
+              prev
             )
           );
         }
@@ -2529,6 +2707,7 @@ export default function App() {
       });
     } catch {}
 
+    unmarkReturnedToReady(orderToDelete);
     setOrders((prev) => prev.filter((o) => !isSameOrder(o, orderToDelete)));
     setPluginCourierTab((prev) => {
       if (!prev) return prev;
@@ -2621,6 +2800,7 @@ export default function App() {
       },
     });
 
+    markReturnedToReady(orderToClear);
     applyUpdatedOrderEverywhere(clearedOrder);
 
     const hasPluginRecord = !orderToClear.isLocalOrder || (targetRow !== undefined && targetRow > 0);
